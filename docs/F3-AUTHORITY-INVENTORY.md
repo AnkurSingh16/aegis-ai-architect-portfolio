@@ -2,7 +2,8 @@
 
 > **Superseded in part by B1.4 (migration 028).** The statements about `aegis_app` and `aegis_gateway` below describe the state at migration
 > 026. Migration 028 replaces the authority predicates for the named tables with `aegis_authority.bound_grant`, and removes the gateway's
-> membership enumeration. The remaining raw-setting paths are listed in `docs/F3-B1-4-ENFORCEMENT.md`. Its Class A wording is corrected
+> membership enumeration. Migrations 029 and 030 correct and extend that state (fixture grants, record reads, gateway events written by the
+> database). The remaining raw-setting paths are listed in `docs/F3-B1-4-ENFORCEMENT.md` section 8. Its Class A wording is corrected
 > by the runtime evidence cited there: the nested membership policy made the case, tenant and audit predicates principal-bound only through a
 > caller-controlled session value, so they were forgeable (B2), not safely principal-bound.
 

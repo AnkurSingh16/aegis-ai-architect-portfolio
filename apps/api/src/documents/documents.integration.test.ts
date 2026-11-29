@@ -17,7 +17,7 @@ import { ndcgAtK, recallAtK, reciprocalRank, reciprocalRankFusion } from '../ret
 import type { TenantQueryable } from '../security/tool-approval-store.js';
 import type { PoolClient } from 'pg';
 import { writeFileSync } from 'node:fs';
-import { withBoundTransaction } from '../auth/authority-session.js';
+import { boundRole, withBoundTransaction } from '../auth/authority-session.js';
 
 const adminUrl = process.env.TEST_DATABASE_ADMIN_URL;
 const runtimeUrl = process.env.TEST_DATABASE_URL;
@@ -344,6 +344,14 @@ describe('vector retrieval with row-level tenant isolation', () => {
     expect(hits[0]).toMatchObject({ chunkId: northChunks[0].id, sourceIdentity: northChunks[0].source });
     expect(hits.every((hit) => hit.sourceIdentity.startsWith('SYNTHETIC-NORTH-'))).toBe(true);
     expect(hits.map((hit) => hit.chunkId)).not.toContain(southChunks[0].id);
+  });
+
+  it('embedding authority for the vector subject: the grant is operator and the chunk check is true (each step asserted separately)', async () => {
+    await withBoundTransaction(runtime, vectorIdentity, north.tenantId, 'embedding_write', async (client) => {
+      expect(await boundRole(client, 'embedding_write')).toBe('operator');
+      expect((await client.query<{ ok: boolean }>('SELECT aegis_authority.embeddable_chunk($1, $2) AS ok', [northChunks[2].id, north.tenantId])).rows[0].ok)
+        .toBe(true);
+    });
   });
 
   it('refuses to store an embedding for a chunk that belongs to another tenant', async () => {

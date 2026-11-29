@@ -96,9 +96,7 @@ export async function submitInvestigation(run: AuthorityRunner, principal: Princ
       `INSERT INTO aegis.investigation_requests (execution_id, tenant_id, question, question_digest, principal_ref)
        VALUES ($1, $2, $3, $4, $5)`,
       [executionId, input.tenantId, question, questionDigest, digest]);
-    await client.query(
-      `INSERT INTO aegis.agent_execution_events (tenant_id, execution_id, event_type, outcome, reason, fencing_token)
-       VALUES ($1, $2, 'execution_created', 'accepted', NULL, 0)`, [input.tenantId, executionId]);
+    // The execution_created event is written by the database in the same statement as the execution (migration 030); the gateway cannot write it.
     return { executionId, created: true };
   });
 }
@@ -160,8 +158,7 @@ export async function requestCancellation(run: AuthorityRunner, principal: Princ
         RETURNING execution_id`,
       [input.executionId, input.tenantId, input.reason, digest]);
     if (transitioned.rows.length === 1) {
-      await client.query(`INSERT INTO aegis.agent_execution_events (tenant_id, execution_id, event_type, outcome, reason, actor_agent,
-          actor_instance) VALUES ($1, $2, 'cancel_requested', 'accepted', 'requested', NULL, $3)`, [input.tenantId, input.executionId, digest]);
+      // The cancel_requested event is written by the database on the false-to-true transition (migration 030).
       return { accepted: true, state: 'cancel_requested' as const };
     }
     // Nothing changed: either a request already exists, or the execution became terminal under a concurrent write. Re-read the committed row.

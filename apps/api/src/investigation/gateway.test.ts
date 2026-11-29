@@ -102,7 +102,8 @@ describe('submitInvestigation', () => {
     const request = script.calls.find((c) => c.sql.includes('INSERT INTO aegis.investigation_requests'));
     expect(request?.values[2]).toBe('Which procedure applies?');
     expect(request?.values[3]).toBe(createHash('sha256').update('Which procedure applies?', 'utf8').digest('hex'));
-    expect(script.calls.some((c) => c.sql.includes("'execution_created'"))).toBe(true);
+    // The execution_created event is written by the database trigger on the INSERT (migration 030), not by the gateway.
+    expect(script.calls.some((c) => c.sql.includes('agent_execution_events'))).toBe(false);
   });
 
   it('returns the same execution on an idempotent retry by the same principal, and writes no second request', async () => {
@@ -227,7 +228,7 @@ describe('requestCancellation', () => {
     }
   });
 
-  it('records the cancellation request for the owner of a running execution, with one audit event', async () => {
+  it('records the cancellation request for the owner of a running execution, leaving the event to the database', async () => {
     const script = scriptedRunner(execution(digestOf(owner), 'running'));
     expect(await requestCancellation(script.run, owner, { tenantId: NORTH, executionId: EXECUTION, reason: 'user_cancelled' }))
       .toEqual({ accepted: true, state: 'cancel_requested' });
@@ -235,9 +236,8 @@ describe('requestCancellation', () => {
     expect(update?.sql).toContain('cancel_requested = true');
     expect(update?.sql).toContain('principal_ref = $4');
     expect(update?.values).toEqual([EXECUTION, NORTH, 'user_cancelled', digestOf(owner)]);
-    const event = script.calls.filter((c) => c.sql.includes('INSERT INTO aegis.agent_execution_events'));
-    expect(event).toHaveLength(1);
-    expect(event[0].values[2]).toBe(digestOf(owner));
+    // The cancel_requested event is written by the database on the false-to-true transition (migration 030): the gateway writes none.
+    expect(script.calls.filter((c) => c.sql.includes('agent_execution_events'))).toHaveLength(0);
   });
 
   it('a repeated request is idempotent: no second event, and the state reports it was already requested', async () => {

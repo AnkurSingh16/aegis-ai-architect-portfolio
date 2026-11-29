@@ -5,9 +5,9 @@ import { resolveFixture } from '../storage/config.js';
 import { createDatabasePool, withSignedFixtureTransaction, FIXTURE_ISSUER, FIXTURE_SUBJECT } from '../storage/database.js';
 import { migrateDatabase } from '../storage/migrations.js';
 import { roleUrl } from '../orchestration/messaging/testing/support.js';
-import { principalDigest, INVESTIGATION_LIMITS, INVESTIGATION_SCOPES, submitInvestigation, type Principal } from '../investigation/gateway.js';
+import { principalDigest, INVESTIGATION_LIMITS, INVESTIGATION_SCOPES, requestCancellation, submitInvestigation, type Principal } from '../investigation/gateway.js';
 import { applicationSigner, boundRunner, bindAuthority, boundRole, fixtureSigner, withBoundTransaction, type VerifiedIdentity } from './authority-session.js';
-import { APP_KEY_ID, provisionFixtureAuthority } from './authority-test-provisioning.js';
+import { APP_KEY_ID, assertionForTest, provisionFixtureAuthority } from './authority-test-provisioning.js';
 import { AuthorizationError } from './token.js';
 
 // B1.4 remediation acceptance on real PostgreSQL (migration 029). Each prohibited operation is isolated: it is attempted in a savepoint, with
@@ -130,47 +130,94 @@ describe('S1 gateway execution creation: the database enforces the investigation
   });
 });
 
-describe('S2 gateway events: a purpose creates only its own event, for the verified principal\'s execution', () => {
-  it('a read-purpose assertion cannot insert any execution event', async () => {
+describe('S2 gateway events are written by the database on the actual state transition (migration 030)', () => {
+  const eventCount = async (executionId: string, type: string) => (await admin.query<{ n: number }>(
+    'SELECT count(*)::int AS n FROM aegis.agent_execution_events WHERE execution_id = $1 AND event_type = $2', [executionId, type])).rows[0].n;
+
+  it('the gateway cannot write any execution event directly, under any purpose; only the real creation event exists', async () => {
     const created = await submitInvestigation(boundRunner(gateway, identity(reader)), identity(reader), {
       tenantId: north.tenantId, idempotencyKey: randomUUID(), question: 'synthetic question' });
-    await withBoundTransaction(gateway, identity(reader), north.tenantId, 'investigation_read', async (client) => {
-      expect(await probe(client, `INSERT INTO aegis.agent_execution_events (tenant_id, execution_id, event_type, outcome, reason, fencing_token)
-        VALUES ($1, $2, 'execution_created', 'accepted', NULL, 0)`, [north.tenantId, created.executionId])).toBe('42501');
-    });
+    for (const purpose of ['investigation_read', 'investigation_create', 'investigation_cancel'] as const) {
+      await withBoundTransaction(gateway, identity(reader), north.tenantId, purpose, async (client) => {
+        expect(await probe(client, `INSERT INTO aegis.agent_execution_events (tenant_id, execution_id, event_type, outcome, reason, fencing_token)
+          VALUES ($1, $2, 'execution_created', 'accepted', NULL, 0)`, [north.tenantId, created.executionId])).toBe('42501');
+        expect(await probe(client, `INSERT INTO aegis.agent_execution_events (tenant_id, execution_id, event_type, outcome, reason, actor_instance)
+          VALUES ($1, $2, 'cancel_requested', 'accepted', 'requested', $3)`, [north.tenantId, created.executionId, principalDigest(issuer, reader)])).toBe('42501');
+      });
+    }
+    expect(await eventCount(created.executionId, 'execution_created')).toBe(1);
+    expect(await eventCount(created.executionId, 'cancel_requested')).toBe(0);
   });
 
-  it('a create-purpose assertion cannot fabricate a cancellation or an unrelated event; the legitimate creation event is accepted', async () => {
-    const created = await submitInvestigation(boundRunner(gateway, identity(reader)), identity(reader), {
-      tenantId: north.tenantId, idempotencyKey: randomUUID(), question: 'synthetic question' });
-    await withBoundTransaction(gateway, identity(reader), north.tenantId, 'investigation_create', async (client) => {
-      expect(await probe(client, `INSERT INTO aegis.agent_execution_events (tenant_id, execution_id, event_type, outcome, reason, actor_instance)
-        VALUES ($1, $2, 'cancel_requested', 'accepted', 'requested', $3)`, [north.tenantId, created.executionId, principalDigest(issuer, reader)])).toBe('42501');
-      expect(await probe(client, `INSERT INTO aegis.agent_execution_events (tenant_id, execution_id, event_type, outcome, reason, fencing_token)
-        VALUES ($1, $2, 'succeeded', 'accepted', NULL, 0)`, [north.tenantId, created.executionId])).toBe('42501');
-      expect(await probe(client, `INSERT INTO aegis.agent_execution_events (tenant_id, execution_id, event_type, outcome, reason, fencing_token)
-        VALUES ($1, $2, 'execution_created', 'accepted', NULL, 0)`, [north.tenantId, created.executionId])).toBe('accepted');
-    });
+  it('actual creation records exactly one creation event; an idempotent resubmission creates no duplicate', async () => {
+    const key = randomUUID();
+    const first = await submitInvestigation(boundRunner(gateway, identity(reader)), identity(reader), {
+      tenantId: north.tenantId, idempotencyKey: key, question: 'synthetic question' });
+    const again = await submitInvestigation(boundRunner(gateway, identity(reader)), identity(reader), {
+      tenantId: north.tenantId, idempotencyKey: key, question: 'synthetic question' });
+    expect(again.created).toBe(false);
+    expect(await eventCount(first.executionId, 'execution_created')).toBe(1);
   });
 
-  it('a cancellation-purpose assertion cannot manufacture an unrelated event, and its legitimate cancellation event is accepted', async () => {
+  it('actual cancellation records exactly one cancel_requested event with the verified actor; a repeated cancellation creates none', async () => {
     const created = await submitInvestigation(boundRunner(gateway, identity(reader)), identity(reader), {
       tenantId: north.tenantId, idempotencyKey: randomUUID(), question: 'synthetic question' });
+    const first = await requestCancellation(boundRunner(gateway, identity(reader)), identity(reader), {
+      tenantId: north.tenantId, executionId: created.executionId, reason: 'user_request' });
+    expect(first).toEqual({ accepted: true, state: 'cancel_requested' });
+    const again = await requestCancellation(boundRunner(gateway, identity(reader)), identity(reader), {
+      tenantId: north.tenantId, executionId: created.executionId, reason: 'user_request' });
+    expect(again.accepted).toBe(true);
+    expect(await eventCount(created.executionId, 'cancel_requested')).toBe(1);
+    const actor = (await admin.query<{ actor_instance: string; actor_agent: string | null }>(
+      `SELECT actor_instance, actor_agent FROM aegis.agent_execution_events WHERE execution_id = $1 AND event_type = 'cancel_requested'`,
+      [created.executionId])).rows[0];
+    expect(actor).toEqual({ actor_instance: principalDigest(issuer, reader), actor_agent: null });
+  });
+
+  it('a terminal execution cannot be cancelled through the gateway: the update matches nothing and no event is written', async () => {
+    const created = await submitInvestigation(boundRunner(gateway, identity(reader)), identity(reader), {
+      tenantId: north.tenantId, idempotencyKey: randomUUID(), question: 'synthetic question' });
+    await admin.query(`UPDATE aegis.agent_executions SET status = 'failed', workflow_stage = 'failed' WHERE execution_id = $1`, [created.executionId])
+      .catch(async () => admin.query(`UPDATE aegis.agent_executions SET status = 'failed' WHERE execution_id = $1`, [created.executionId]));
     await withBoundTransaction(gateway, identity(reader), north.tenantId, 'investigation_cancel', async (client) => {
-      expect(await probe(client, `INSERT INTO aegis.agent_execution_events (tenant_id, execution_id, event_type, outcome, reason, fencing_token)
-        VALUES ($1, $2, 'execution_created', 'accepted', NULL, 0)`, [north.tenantId, created.executionId])).toBe('42501');
-      expect(await probe(client, `INSERT INTO aegis.agent_execution_events (tenant_id, execution_id, event_type, outcome, reason, actor_instance)
-        VALUES ($1, $2, 'cancel_requested', 'accepted', 'requested', $3)`, [north.tenantId, created.executionId, principalDigest(issuer, reader)])).toBe('accepted');
+      const res = await client.query(`UPDATE aegis.agent_executions SET cancel_requested = true, cancel_reason = 'user_request',
+        version = version + 1, updated_at = clock_timestamp() WHERE execution_id = $1 AND tenant_id = $2 AND NOT cancel_requested`,
+      [created.executionId, north.tenantId]);
+      expect(res.rowCount).toBe(0);
     });
+    expect(await eventCount(created.executionId, 'cancel_requested')).toBe(0);
+    expect((await admin.query<{ cancel_requested: boolean }>('SELECT cancel_requested FROM aegis.agent_executions WHERE execution_id = $1',
+      [created.executionId])).rows[0].cancel_requested).toBe(false);
   });
 
-  it('a principal cannot attribute a cancellation event to another principal', async () => {
+  it('the gateway cancellation update cannot alter the version, the reason or the timestamps outside the authorised transition', async () => {
+    const created = await submitInvestigation(boundRunner(gateway, identity(reader)), identity(reader), {
+      tenantId: north.tenantId, idempotencyKey: randomUUID(), question: 'synthetic question' });
+    const before = (await admin.query<{ version: number }>('SELECT version FROM aegis.agent_executions WHERE execution_id = $1', [created.executionId])).rows[0].version;
+    await withBoundTransaction(gateway, identity(reader), north.tenantId, 'investigation_cancel', async (client) => {
+      // A forged version jump is replaced by the database's own increment: the authorised transition, not the caller's value.
+      await client.query(`UPDATE aegis.agent_executions SET cancel_requested = true, cancel_reason = 'user_request', version = 99, updated_at = clock_timestamp()
+        WHERE execution_id = $1 AND tenant_id = $2`, [created.executionId, north.tenantId]);
+      expect(await probe(client, `UPDATE aegis.agent_executions SET cancel_requested = true, cancel_reason = 'Not A Reason'
+        WHERE execution_id = $1 AND tenant_id = $2`, [created.executionId, north.tenantId])).toBe('42501');
+      expect(await probe(client, `UPDATE aegis.agent_executions SET status = 'failed' WHERE execution_id = $1`, [created.executionId])).toBe('42501');
+    });
+    const after = (await admin.query<{ version: number; cancel_reason: string }>(
+      'SELECT version, cancel_reason FROM aegis.agent_executions WHERE execution_id = $1', [created.executionId])).rows[0];
+    expect(after.version).toBe(before + 1);
+    expect(after.cancel_reason).toBe('user_request');
+  });
+
+  it('another principal cannot cancel or write an event for this execution, and nothing changes', async () => {
     const created = await submitInvestigation(boundRunner(gateway, identity(reader)), identity(reader), {
       tenantId: north.tenantId, idempotencyKey: randomUUID(), question: 'synthetic question' });
     await withBoundTransaction(gateway, identity(otherReader), north.tenantId, 'investigation_cancel', async (client) => {
-      expect(await probe(client, `INSERT INTO aegis.agent_execution_events (tenant_id, execution_id, event_type, outcome, reason, actor_instance)
-        VALUES ($1, $2, 'cancel_requested', 'accepted', 'requested', $3)`, [north.tenantId, created.executionId, principalDigest(issuer, reader)])).toBe('42501');
+      const res = await client.query(`UPDATE aegis.agent_executions SET cancel_requested = true, cancel_reason = 'user_request'
+        WHERE execution_id = $1 AND tenant_id = $2`, [created.executionId, north.tenantId]);
+      expect(res.rowCount).toBe(0);
     });
+    expect(await eventCount(created.executionId, 'cancel_requested')).toBe(0);
   });
 });
 
@@ -273,6 +320,14 @@ describe('S6 attribution, principal reference and token scope', () => {
     await expect(withBoundTransaction(app, writeOnly, north.tenantId, 'case_read', async () => 'unexpected')).rejects.toBeInstanceOf(AuthorizationError);
   });
 
+  it('historical supported principals keep their reference: an Auth0-style subject containing a separator is unchanged and still owned', async () => {
+    const historicalIssuer = 'https://tenant.auth0.example/';
+    const historicalSubject = 'auth0|64f1c2d3e4b5a6978f012345';
+    const dbRef = (await admin.query<{ ref: string }>(`SELECT encode(aegis_crypto.digest(convert_to($1, 'UTF8'), 'sha256'), 'hex') AS ref`,
+      [`principal-v1|${historicalIssuer}|${historicalSubject}`])).rows[0].ref;
+    expect(principalDigest(historicalIssuer, historicalSubject)).toBe(dbRef);
+  });
+
   it('the principal reference is the digest of the verified issuer and subject, and the database and gateway agree', async () => {
     const dbRef = (await admin.query<{ ref: string }>(`SELECT encode(aegis_crypto.digest(convert_to($1, 'UTF8'), 'sha256'), 'hex') AS ref`,
       [`principal-v1|${issuer}|${reader}`])).rows[0].ref;
@@ -280,11 +335,63 @@ describe('S6 attribution, principal reference and token scope', () => {
   });
 });
 
+describe('least privilege: fixture and write-only authority reach only their intended capabilities', () => {
+  it('a valid fixture case assertion reads its synthetic cases but no authenticated case review, document, chunk or embedding', async () => {
+    const caseId = await withBoundTransaction(app, identity(operator), north.tenantId, 'case_write', async (client) =>
+      (await client.query<{ id: string }>(`INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, 'SYNTHETIC-LOGIN-001') RETURNING id`,
+        [north.tenantId])).rows[0].id);
+    await withBoundTransaction(app, identity(operator), north.tenantId, 'case_write', async (client) => {
+      await client.query(`INSERT INTO aegis.case_reviews (tenant_id, case_id, decision, idempotency_key) VALUES ($1, $2, 'approve', $3)`,
+        [north.tenantId, caseId, randomUUID()]);
+    });
+    await withSignedFixtureTransaction(app, north, 'case_read', async (client) => {
+      expect((await client.query('SELECT id FROM aegis.support_cases WHERE id = $1', [caseId])).rowCount).toBe(1);
+      expect((await client.query('SELECT review_id FROM aegis.case_reviews')).rowCount).toBe(0);
+      expect((await client.query('SELECT id FROM aegis.documents')).rowCount).toBe(0);
+      expect((await client.query('SELECT id FROM aegis.document_chunks')).rowCount).toBe(0);
+      expect((await client.query('SELECT chunk_id FROM aegis.chunk_embeddings')).rowCount).toBe(0);
+    });
+    // Positive control: the same records are visible to an authenticated operator in the same tenant.
+    await withBoundTransaction(app, identity(operator), north.tenantId, 'case_read', async (client) => {
+      expect((await client.query('SELECT review_id FROM aegis.case_reviews')).rowCount).toBeGreaterThanOrEqual(1);
+      expect((await client.query('SELECT id FROM aegis.document_chunks')).rowCount).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  it('a write-only assertion writes and reads back its own case, and reads no document, chunk or review', async () => {
+    const writeOnly = identity(operator, ['write:cases']);
+    const id = await withBoundTransaction(app, writeOnly, north.tenantId, 'case_write', async (client) => {
+      const inserted = (await client.query<{ id: string }>(`INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, 'SYNTHETIC-LOGIN-001')
+        RETURNING id`, [north.tenantId])).rows[0].id;
+      expect((await client.query('SELECT id FROM aegis.document_chunks')).rowCount).toBe(0);
+      expect((await client.query('SELECT review_id FROM aegis.case_reviews')).rowCount).toBe(0);
+      return inserted;
+    });
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it('a purpose is established only through its own login: the signer fails closed, and the database refuses a misrouted token', async () => {
+    await expect(withBoundTransaction(gateway, identity(reader), north.tenantId, 'case_read', async () => 'unexpected'))
+      .rejects.toThrow('authority signer unavailable');
+    await expect(withBoundTransaction(app, identity(reader), north.tenantId, 'investigation_create', async () => 'unexpected'))
+      .rejects.toThrow('authority signer unavailable');
+    for (const [pool, purpose] of [[gateway, 'case_read'], [app, 'investigation_create']] as const) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const token = await assertionForTest(client, { identity: identity(reader), tenantId: north.tenantId, purpose, signer: applicationSigner() });
+        await client.query("SELECT set_config('aegis.assertion', $1, true)", [token]);
+        await expect(boundRole(client, purpose)).rejects.toMatchObject({ code: '42501' });
+      } finally { await client.query('ROLLBACK').catch(() => undefined); client.release(); }
+    }
+  });
+});
+
 describe('embedding authority (embedding_write is narrow and never grants case writes)', () => {
   it('an operator embeds its own tenant chunk; a reader, a case-write assertion and a foreign-tenant chunk are each refused', async () => {
     const vector = `[${Array.from({ length: 768 }, () => 0.5).join(',')}]`;
     const embed = (client: PoolClient, chunk: string, tenant: string) => probe(client,
-      `INSERT INTO aegis.chunk_embeddings (chunk_id, tenant_id, model, model_digest, embedding) VALUES ($1, $2, 'synthetic-model', repeat('c', 64), $3::vector)`,
+      `INSERT INTO aegis.chunk_embeddings (chunk_id, tenant_id, model, model_digest, embedding) VALUES ($1, $2, 'nomic-embed-text', repeat('c', 64), $3::vector)`,
       [chunk, tenant, vector]);
     await withBoundTransaction(app, identity(operator), north.tenantId, 'embedding_write', async (client) => {
       expect(await embed(client, northChunk, north.tenantId)).toBe('accepted');
@@ -349,6 +456,7 @@ describe('revocation and expiry: each boundary is tested on its own (no claim be
     const short = identity(reader, ['read:cases'], Math.floor(Date.now() / 1000) + 4);
     await withBoundTransaction(app, short, north.tenantId, 'case_read', async (client) => {
       expect(await boundRole(client, 'case_read')).toBe('reader');
+      await client.query("SET LOCAL statement_timeout = '60s'");
       await client.query('SELECT pg_sleep(6)');
       await expect(boundRole(client, 'case_read')).rejects.toMatchObject({ code: '42501' });
     });

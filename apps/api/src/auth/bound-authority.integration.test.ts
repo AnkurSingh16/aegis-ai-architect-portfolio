@@ -8,7 +8,7 @@ import { roleUrl } from '../orchestration/messaging/testing/support.js';
 import { submitInvestigation, readInvestigation, requestCancellation, GatewayError, type Principal } from '../investigation/gateway.js';
 import { applicationSigner, bindAuthority, boundRole, boundRunner, fixtureSigner, withBoundTransaction, type AuthorityPurpose,
   type VerifiedIdentity } from './authority-session.js';
-import { provisionFixtureAuthority } from './authority-test-provisioning.js';
+import { assertionForTest, provisionFixtureAuthority } from './authority-test-provisioning.js';
 import { AuthorizationError } from './token.js';
 
 // B1.4 acceptance on real PostgreSQL. Every refusal here is decided by the DATABASE (migration 028), not by the signer. Runtime logins
@@ -39,10 +39,12 @@ const fixtureIdentity = (overrides: Partial<VerifiedIdentity> = {}): VerifiedIde
 
 /** Binds with the FIXTURE signing key directly, then asks the database to grant. Used to prove the database refuses fixture keys misused. */
 async function underFixtureKey(pool: Pool, who: VerifiedIdentity, tenantId: string, purpose: AuthorityPurpose): Promise<string | undefined> {
+  // The assertion is built directly (no signer login check) so that the DATABASE decides the refusal.
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    await bindAuthority(client, { identity: who, tenantId, purpose, signer: fixtureSigner() });
+    const token = await assertionForTest(client, { identity: who, tenantId, purpose, signer: fixtureSigner() });
+    await client.query("SELECT set_config('aegis.assertion', $1, true)", [token]);
     const role = await boundRole(client, purpose);
     await client.query('COMMIT');
     return role;

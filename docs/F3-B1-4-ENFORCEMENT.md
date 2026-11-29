@@ -1,84 +1,125 @@
-# F3 verified authority enforcement (Phase B1.4): design, scope and status
+# F3 verified authority enforcement (Phase B1.4): effective state, tested guarantees and limits
 
-Status: implementation and CI verification in progress on PR #84. **F3 is not remediated.** This document records what migration 028 changes,
-what it does not change, and what the exact-head CI run must confirm.
+Status: **B1.4 implementation complete in source; qualification depends on the exact-head CI run recorded in the PR description.** F3 is **not**
+remediated. Remaining work is listed in section 8.
 
-## Mechanism
+Migrations: 001–027 are the frozen base. 028 introduced the enforcement, 029 corrected it, 030 moved gateway event writes into the database.
+Each later migration is additive and was not written into an earlier one.
 
-1. The application derives one assertion from a verified identity (token issuer, subject, scopes and expiry) and one approved purpose. It
-   reads the transaction ID, backend PID and login from the database itself, signs the assertion with a key from its environment, and stores
-   it in the transaction-local setting `aegis.assertion`. Missing signing configuration fails closed.
-2. Every protected policy calls `aegis_authority.bound_grant(purpose)`. The function verifies the assertion (MAC, audience, transaction,
-   backend, login, clock and expiry), then reads actual membership, derives the principal reference, and returns zero or one row.
-3. Nothing is cached. The grant is recomputed on each statement, so a removed membership or an expired assertion takes effect at the next
-   statement.
-4. Raw settings (`aegis.access_mode`, `aegis.principal_*`, `aegis.tenant_id`) grant nothing in the policies that migration 028 replaces.
+## 1. Mechanism
 
-## Purposes and grants
+1. The application derives one assertion from a verified identity (token issuer, subject, scopes and expiry) and one approved purpose. It reads
+   the transaction ID, backend PID and login from PostgreSQL, signs with a key from its environment, and stores the assertion in the
+   transaction-local setting `aegis.assertion`. The signer refuses a purpose presented through the wrong workload login, and fails closed when
+   its configuration is missing.
+2. Protected policies call `aegis_authority.bound_grant(purpose)`. It re-verifies the assertion on every call (MAC, audience, transaction,
+   backend, login, clock and expiry), reads actual membership, derives the principal reference in the database, and returns zero or one row.
+3. Nothing is cached in a session setting or a table. The grant is recomputed per statement.
+4. Raw settings (`aegis.access_mode`, `aegis.principal_*`, `aegis.tenant_id`) grant nothing in the policies replaced by 028–030.
 
-| Purpose | Accepted assertion purposes | Scope required | Membership rule |
+## 2. Purposes, logins and grants (effective after 030)
+
+| Assertion purpose | Login that may establish it | Scope required | Grants (`bound_grant` purpose) |
 |---|---|---|---|
-| `case_read` | `case_read`, `case_write` | `read:cases` | any membership |
-| `case_write` | `case_write` | `write:cases` | `operator` only |
-| `investigation_read` | `investigation_read`, `investigation_create`, `investigation_cancel` | `read:cases` | any membership |
-| `investigation_create` | `investigation_create` | `read:cases` | any membership |
-| `investigation_cancel` | `investigation_cancel` | `read:cases` | any membership |
+| `case_read` | `aegis_app` | `read:cases` | `case_read` (tenants, support cases, audit); `record_read` (documents, chunks, case reviews, memberships, embeddings) |
+| `case_write` | `aegis_app` | `write:cases`, role `operator` | `case_write` (support case insert and update); `case_read` (read visibility of cases and audit only, for INSERT ... RETURNING) |
+| `embedding_write` | `aegis_app` | `write:cases`, role `operator` | `embedding_write` (chunk embedding insert, only for a chunk of the same tenant) |
+| `investigation_read`, `investigation_create`, `investigation_cancel` | `aegis_gateway` | `read:cases` | the gateway policies named in section 4 |
+| `workflow_bookkeeping` | `aegis_orchestrator` | (not granted to any policy in B1.4) | none |
 
-## Fixture authority (development and CI only)
+`record_read` is accepted only from `case_read` assertions. A write-scoped assertion therefore cannot read documents, chunks, embeddings, case
+reviews or memberships. Fixture identities can never obtain `record_read`.
 
-- A separate fixture key (`key_class = 'fixture'`) can authorise only the reserved issuer `urn:aegis:fixture`, a subject registered in
-  `aegis_authority.fixture_principals` for that tenant, the `aegis_app` login, and the `case_read` or `case_write` purposes. The verifier enforces
-  each of these.
-- An application key cannot authorise the fixture issuer.
-- A fixture identity still needs an administrator-provisioned membership. The registry alone grants nothing.
-- The CLI runs as `aegis_app` with signed fixture authority. The raw fixture helper is restricted to the `aegis_fixture` role, which remains an
-  open F2 item and is not granted to any application login.
+## 3. Fixture authority (development and CI only)
 
-## Replaced policies
+- A fixture key (`key_class = 'fixture'`) authorises only the reserved issuer `urn:aegis:fixture`, the `aegis_app` login, and the purposes
+  `case_read` and `case_write`.
+- A fixture key is bound to explicit grants in `aegis_authority.fixture_grants` (key, identity, tenant and purpose). A registered fixture identity
+  is not usable through a key unless that exact grant exists. The fixture identity also needs an administrator-provisioned membership.
+- The CI key is granted the case purposes for the NORTH and SOUTH synthetic tenants, and nothing else. An unassigned registered identity is refused.
+- Fixture identities cannot record authenticated case reviews (030 policy condition), cannot read record data (030 `record_read` refusal), and cannot
+  present embedding or gateway purposes.
+- The CLI runs as `aegis_app` with signed fixture authority. The raw fixture helper is limited to the `aegis_fixture` role. That role
+  remains an **open F2 item**, unchanged in B1.4, and no application or gateway login is a member of it.
 
-- `aegis_app`: memberships (self only), tenants, support cases (read, insert, update), audit reads, documents, document chunks, case reviews
-  (read and insert). Case audit and case review attribution triggers take their values from the verified grant.
-- `aegis_gateway`: membership enumeration removed (policy dropped, SELECT revoked). Executions (read, insert, cancel), investigation requests
-  (read, insert), investigation results (read, through the gateway's own executions) and execution events (insert, for its own executions) are
-  bound to the verified principal and tenant.
+## 4. Gateway events and execution state (migration 030, tested)
 
-## Not replaced in this milestone (B1.5 remainder, insecure under T1 until cut over)
+The gateway has **no INSERT privilege on `agent_execution_events`**. Gateway events are produced by database triggers on the actual state
+transition, in the same statement and transaction:
 
-These policies still read `aegis.tenant_id` (and some `aegis.access_mode`) and are NOT closed by migration 028. The list below is derived from
-the migration sources; the CI catalogue run must confirm it against `pg_policies` before this list is relied on.
+| Event | Produced by | Exactly-once basis | Actor |
+|---|---|---|---|
+| `execution_created` (accepted, fencing 0) | `AFTER INSERT` on `agent_executions`, only when the session login is `aegis_gateway` | an execution row is inserted once; an idempotent resubmission inserts none | none (the row is attributed to the verified principal by `principal_ref`) |
+| `cancel_requested` (accepted, reason `requested`) | `AFTER UPDATE OF cancel_requested`, only on the false-to-true transition | the transition happens once; a repeated request matches no row | `actor_instance` = the row's `principal_ref` |
 
-- `aegis_app`: `workflow_executions` (read, insert, update), `workflow_checkpoints` (read, insert), `tool_approvals` (read, insert, update),
-  `chunk_embeddings` (read, insert), `rate_limit_buckets` (`rate_limit_buckets_tenant` has no `TO`, so it applies to every role).
-- Orchestrator, triage, retrieval, reviewer and operator policies on `agent_*`, `agent_outbox*`, `agent_inbox`, `investigation_candidates`, and
-  the operator and participant policies that use the tenant setting.
-- Ingestion (`aegis_ingest`) policies on `documents` and `document_chunks`.
-- Fixture role (`aegis_fixture`) policies, unchanged (F2).
+Other gateway updates are constrained by `BEFORE UPDATE OF cancel_requested` (`gateway_cancel_guard`): the transition must be false to true,
+the execution must be non-terminal, the reason must match `^[a-z_]{1,40}$`, `version` is advanced by the database, and `updated_at` is set by the
+database. The gateway's column privilege is limited to `cancel_requested`, `cancel_reason`, `version` and `updated_at`.
 
-The tenant-only workflow runner (`apps/api/src/workflow/workflow-routes.ts`, `tenantRunner`) still sets `aegis.tenant_id` and depends on these
-policies. It is part of B1.5.
+The `exec_gateway_cancel` policy also requires a non-terminal execution. The orchestrator's events and the Phase A cancellation protocol (migrations
+023–026) are unchanged; the orchestrator keeps its own policies and event insert path.
 
-## Revocation and expiry semantics (corrected in B1.4 remediation)
+## 5. Investigation requests and executions (tested)
 
-The application uses REPEATABLE READ for authenticated reads (`withAuthenticatedTransaction`). The gateway and its cancellation ordering use
-READ COMMITTED (`withBoundTransaction`). The boundaries differ, and each is stated and tested separately:
+- `exec_gateway_insert` requires the verified principal and tenant, the initial state (`pending`, version 0, fencing 0, zero counters, no lease,
+  no cancellation request, no cancel reason), `root_agent = 'orchestrator'`, `principal_scopes` exactly `case:read` and `document:read`, and
+  the fixed limits (depth 2, delegations 3, steps 12, grant TTL 300 s, attempts 10).
+- `req_gateway_insert` attaches a request only to an execution owned by the verified principal in the same tenant.
 
-| Boundary | Behaviour | Evidence |
+## 6. Chunk embeddings and records (tested)
+
+- `chunk_embedding_bound_read`: tenant of a `record_read` grant.
+- `chunk_embedding_bound_insert`: tenant of an `embedding_write` grant, and the chunk must belong to that tenant (`embeddable_chunk`, a definer
+  helper that returns a boolean only).
+- Documents, chunks, case reviews and memberships: `record_read` grants only.
+
+## 7. Revocation and expiry: exactly what is and is not claimed
+
+These statements apply to the isolation level named. The application uses REPEATABLE READ for authenticated reads (`withAuthenticatedTransaction`).
+The gateway and its cancellation ordering use READ COMMITTED (`withBoundTransaction`).
+
+| Boundary | Behaviour | Status |
 |---|---|---|
-| Membership removed, subsequent statement, READ COMMITTED | The next statement of an open transaction is refused (no grant). | `authority-corrections` (READ COMMITTED revocation); `bound-authority` |
-| Membership removed, existing REPEATABLE READ transaction | That transaction keeps the grant it saw at its snapshot. It is NOT immediately revoked. | `authority-corrections` (REPEATABLE READ snapshot) |
-| New transaction after the removal | No grant. | `authority-corrections` (REPEATABLE READ snapshot, second transaction) |
-| Assertion expiry | Measured by database time (`clock_timestamp()`), at most 300 seconds from issue. A statement after expiry is refused. | `authority-corrections` (`pg_sleep` past the lifetime) |
-| Key expiry (`not_after` in the past) | The next verification of that key in any transaction is refused. | `authority-corrections` (READ COMMITTED key revocation) |
-| Key rotation | A new `key_id` is added. Old assertions expire by their own lifetime. | design only; not tested in this milestone |
-| Role change (operator to reader) | Read as membership; a reader cannot obtain a write grant. A change inside an existing REPEATABLE READ transaction is not seen until it ends. | same as membership removal |
+| Membership removed by another transaction, **next statement of an open READ COMMITTED transaction** | Refused: the grant is recomputed. | Tested (`authority-corrections`, `bound-authority`). |
+| Membership removed after the snapshot of an **open REPEATABLE READ transaction** | That transaction keeps its snapshot's grant. It is **not** revoked immediately. | Tested (`authority-corrections`, snapshot test). |
+| A new transaction after the removal | No grant. | Tested. |
+| Assertion expiry (database time, at most 300 s from issue) | A statement after the expiry is refused, in READ COMMITTED. | Tested with `pg_sleep` past the lifetime. |
+| Key expiry by schedule (`not_after` in the past) | Refused at the next verification. | Tested for an administrative `not_after` change in READ COMMITTED. |
+| Administrative key-record change after a REPEATABLE READ snapshot | Not claimed. The snapshot continues to see the earlier key record. | Not tested; not claimed. |
+| Key rotation | Add a new `key_id`; old assertions expire by their own lifetime. | Design only; not tested. |
+| Role change | Read as membership. A change inside an open REPEATABLE READ transaction is not seen until it ends. | Same as membership. |
 
-Not claimed: immediate revocation of a REPEATABLE READ transaction that has already taken its snapshot, and immediate revocation of an
-in-flight statement. A transaction that must observe revocation at once has to use READ COMMITTED, or end and begin again.
+No claim of immediate revocation for an already-established REPEATABLE READ snapshot is made.
 
-## Verification status
+## 8. Remaining authority paths (B1.5, not closed by B1.4)
 
-- Typecheck, lint and the API unit suite pass locally for the commit that adds migration 028 (122 files, 1,186 tests).
-- The PostgreSQL integration suite (verifier, catalogue, F3 regression, bound-authority acceptance, gateway, Phase A) has NOT run locally. It is
-  verified only by exact-head CI, and the result is recorded in the PR description.
-- The effective catalogue after migration 028 is captured by `authority-catalogue.integration.test.ts` in CI. That run is the evidence for the
-  policy map above. No catalogue numbers are claimed here.
+These paths still depend on `aegis.tenant_id` or another raw setting, or run multiple transactions without a single bound authority:
+
+- Workflow executions, workflow checkpoints, tool approvals, and `rate_limit_buckets` (`rate_limit_buckets_tenant` has no `TO` clause and applies
+  to every role).
+- The orchestrator, triage, retrieval, reviewer and operator policies on `agent_*` tables, `agent_outbox*`, `agent_inbox` and
+  `investigation_candidates`.
+- The ingestion login (`aegis_ingest`) policies on `documents` and `document_chunks`.
+- The multi-transaction workflow runner (`apps/api/src/workflow/workflow-routes.ts`, `tenantRunner`), which sets the tenant setting and does not
+  bind authority per transaction.
+- The `aegis_fixture` role policies (F2, open).
+
+The list above is derived from migration source. The effective catalogue from CI (section 9) is the evidence to confirm it.
+
+## 9. Evidence and catalogue
+
+- The pre-cutover catalogue (run 46251092556, job 141309262978) is the frozen baseline. Its counts were reported as verified; the JSON body was not
+  present in the job log, so the per-row capture format was introduced.
+- Later catalogues (post-028, post-029, post-030) are captured by `authority-catalogue.integration.test.ts` in CI. They are not mislabelled as the
+  frozen pre-cutover catalogue.
+- Explicit ACL entries (`aclexplode`) are not the same as effective privileges. The catalogue records explicit entries; the effective analysis
+  additionally accounts for owner privileges, PUBLIC execution and default ACLs. No effective-privilege claim beyond the recorded catalogue is made.
+- Runtime-confirmed exposure (B2, B3 before and after) is recorded in `security/f3-baseline.integration.test.ts` and CI. Static source findings
+  are labelled as such in the inventory.
+
+## 10. Design-only or not yet qualified
+
+- Full effective-privilege analysis of PUBLIC and owner grants on every object (the catalogue records explicit entries).
+- Key rotation procedure, end to end.
+- Migration fresh and upgrade paths beyond the counts and version assertions already in the suites, unless CI confirms them.
+- Constant-time behaviour of the MAC comparison: not claimed (see `docs/F3-CRYPTOGRAPHIC-COMPARISON.md`).

@@ -1,5 +1,6 @@
-import { randomBytes } from 'node:crypto';
-import { Pool } from 'pg';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { Pool, type PoolClient } from 'pg';
+import { signAssertion, type AssertionFields } from './db-authority-assertion.js';
 
 /**
  * TEST ONLY. Provisions the disposable test database with authority keys, the verifier configuration and reserved fixture principals.
@@ -51,3 +52,27 @@ export async function provisionFixtureAuthority(adminUrl: string, tenantIds: rea
   }
 }
 
+
+/**
+ * TEST ONLY. Builds an assertion for the CURRENT transaction WITHOUT the signer's login check, so that tests can prove the database refuses a
+ * misused assertion on its own. It uses the same canonical encoding and the given key. Never used by application code.
+ */
+export async function assertionForTest(client: PoolClient, options: {
+  identity: { issuer: string; subject: string; scopes: ReadonlySet<string>; expiresAt: number };
+  tenantId: string;
+  purpose: AssertionFields['purpose'];
+  signer: { keyId: string; key: Buffer; audience: string };
+}): Promise<string> {
+  const bound = (await client.query<{ txid: string; pid: number; now: string; login: string }>(
+    `SELECT pg_current_xact_id()::text AS txid, pg_backend_pid() AS pid,
+            floor(extract(epoch FROM clock_timestamp()))::bigint::text AS now, session_user::text AS login`)).rows[0];
+  const now = Number(bound.now);
+  const scopes = ['read:cases', 'write:cases'].filter((scope) => options.identity.scopes.has(scope));
+  const fields: AssertionFields = {
+    keyId: options.signer.keyId, issuer: options.identity.issuer, subject: options.identity.subject, tenantId: options.tenantId,
+    scopeCeiling: scopes.sort(), purpose: options.purpose, audience: options.signer.audience, runtimeLogin: bound.login,
+    transactionId: bound.txid, backendPid: bound.pid, issuedAt: now, expiresAt: Math.min(now + 300, options.identity.expiresAt),
+    assertionId: randomUUID(),
+  };
+  return signAssertion(fields, options.signer.key);
+}

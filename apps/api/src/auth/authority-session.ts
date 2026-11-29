@@ -10,6 +10,12 @@ import { AuthorizationError } from './token.js';
 /** Operation purposes the application may request. Each maps to one permitted scope and membership rule in the database (migration 028). */
 export type AuthorityPurpose = 'case_read' | 'case_write' | 'embedding_write' | 'investigation_read' | 'investigation_create' | 'investigation_cancel';
 
+/** The workload login that may establish each purpose. Gateway purposes never run through the application pool, and vice versa. */
+const LOGIN_FOR: Record<AuthorityPurpose, string> = {
+  case_read: 'aegis_app', case_write: 'aegis_app', embedding_write: 'aegis_app',
+  investigation_read: 'aegis_gateway', investigation_create: 'aegis_gateway', investigation_cancel: 'aegis_gateway',
+};
+
 /** Fixed short lifetime for an assertion. The effective lifetime is the lower of this and the verified token's remaining validity. */
 const MAX_ASSERTION_SECONDS = 300;
 const KEY_ID = /^[a-z0-9][a-z0-9_-]{0,62}$/;
@@ -80,10 +86,12 @@ export interface BindOptions {
 export async function bindAuthority(client: PoolClient, options: BindOptions): Promise<void> {
   const { identity, tenantId, purpose, signer } = options;
   const scopeCeiling = scopeCeilingFor(identity, purpose);
+  const expectedLogin = LOGIN_FOR[purpose];
   const bound = (await client.query<{ txid: string; pid: number; now: string; login: string }>(
     `SELECT pg_current_xact_id()::text AS txid, pg_backend_pid() AS pid,
             floor(extract(epoch FROM clock_timestamp()))::bigint::text AS now, session_user::text AS login`)).rows[0];
-  if (!bound) throw new AuthorityUnavailableError();
+  // Fail closed on an unexpected runtime identity: a purpose is established only through the workload login that owns it.
+  if (!bound || bound.login !== expectedLogin) throw new AuthorityUnavailableError();
   const now = Number(bound.now);
   // The assertion never outlives the verified identity. An identity already expired is refused before any statement runs.
   const expiresAt = Math.min(now + MAX_ASSERTION_SECONDS, Math.floor(identity.expiresAt));
