@@ -57,18 +57,23 @@ the migration sources; the CI catalogue run must confirm it against `pg_policies
 The tenant-only workflow runner (`apps/api/src/workflow/workflow-routes.ts`, `tenantRunner`) still sets `aegis.tenant_id` and depends on these
 policies. It is part of B1.5.
 
-## Key rotation, expiry and snapshot semantics
+## Revocation and expiry semantics (corrected in B1.4 remediation)
 
-- **Scheduled rotation**: add a new `keys` row with a new `key_id`, sign with the new key, then retire the old row by setting `not_after`.
-  Assertions signed by the old key stay valid until their own expiry (at most 300 seconds) and the key's `not_after`.
-- **Expiry**: `not_after` in the past refuses that key at the next verification. Existing transactions are refused at their next statement.
-- **Emergency revocation**: set `not_after` to now. Verification is by statement, so transactions already in progress are refused at their next
-  protected statement. A statement already executing is not interrupted.
-- **REPEATABLE READ snapshots**: membership reads inside the verifier use the caller's snapshot. For an authenticated read at REPEATABLE READ,
-  a membership removed after the snapshot began is not seen until the transaction ends. No immediate-revocation guarantee across existing
-  snapshots is claimed.
-- **Long transactions**: an assertion lasts at most 300 seconds from database time. A transaction that runs longer fails closed at its next
-  protected statement.
+The application uses REPEATABLE READ for authenticated reads (`withAuthenticatedTransaction`). The gateway and its cancellation ordering use
+READ COMMITTED (`withBoundTransaction`). The boundaries differ, and each is stated and tested separately:
+
+| Boundary | Behaviour | Evidence |
+|---|---|---|
+| Membership removed, subsequent statement, READ COMMITTED | The next statement of an open transaction is refused (no grant). | `authority-corrections` (READ COMMITTED revocation); `bound-authority` |
+| Membership removed, existing REPEATABLE READ transaction | That transaction keeps the grant it saw at its snapshot. It is NOT immediately revoked. | `authority-corrections` (REPEATABLE READ snapshot) |
+| New transaction after the removal | No grant. | `authority-corrections` (REPEATABLE READ snapshot, second transaction) |
+| Assertion expiry | Measured by database time (`clock_timestamp()`), at most 300 seconds from issue. A statement after expiry is refused. | `authority-corrections` (`pg_sleep` past the lifetime) |
+| Key expiry (`not_after` in the past) | The next verification of that key in any transaction is refused. | `authority-corrections` (READ COMMITTED key revocation) |
+| Key rotation | A new `key_id` is added. Old assertions expire by their own lifetime. | design only; not tested in this milestone |
+| Role change (operator to reader) | Read as membership; a reader cannot obtain a write grant. A change inside an existing REPEATABLE READ transaction is not seen until it ends. | same as membership removal |
+
+Not claimed: immediate revocation of a REPEATABLE READ transaction that has already taken its snapshot, and immediate revocation of an
+in-flight statement. A transaction that must observe revocation at once has to use READ COMMITTED, or end and begin again.
 
 ## Verification status
 

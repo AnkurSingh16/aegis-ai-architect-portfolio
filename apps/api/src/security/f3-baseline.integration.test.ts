@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
 import { resolveFixture } from '../storage/config.js';
-import { createDatabasePool } from '../storage/database.js';
+import { createDatabasePool, withSignedFixtureTransaction } from '../storage/database.js';
+import { provisionFixtureAuthority } from '../auth/authority-test-provisioning.js';
 import { migrateDatabase } from '../storage/migrations.js';
 import { roleUrl } from '../orchestration/messaging/testing/support.js';
 import { withMessagingContext } from '../orchestration/messaging/context.js';
@@ -32,20 +33,12 @@ const gateway = createDatabasePool(roleUrl('gateway'), 2);
 let northCaseId: string;
 let southCaseId: string;
 
-/** Inserts one synthetic case through the administrator (fixture setup only). */
-async function insertCase(tenant: string, syntheticCaseId: 'SYNTHETIC-LOGIN-001' | 'SYNTHETIC-BILLING-002'): Promise<string> {
-  const client = await admin.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query("SELECT set_config('aegis.tenant_id', $1, true)", [tenant]);
-    const id = (await client.query<{ id: string }>(
-      'INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, $2) RETURNING id', [tenant, syntheticCaseId])).rows[0].id;
-    await client.query('COMMIT');
-    return id;
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
-    throw error;
-  } finally { client.release(); }
+/** Inserts a case through the SIGNED fixture authority (fixture key, synthetic identity, granted operator). No trigger or RLS bypass. */
+async function insertCase(tenant: string, caseId: string): Promise<string> {
+  const fixture = tenant === north.tenantId ? north : south;
+  return withSignedFixtureTransaction(app, fixture, 'case_write', async (client) =>
+    (await client.query<{ id: string }>('INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, $2) RETURNING id',
+      [tenant, caseId])).rows[0].id);
 }
 
 beforeAll(async () => {
@@ -55,6 +48,7 @@ beforeAll(async () => {
   // NORTH has one member (the victim). SOUTH has a member, but not the NORTH member. The attacker has no membership anywhere.
   await admin.query(`INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ($1, $2, $3, 'reader'), ($1, $4, $5, 'reader')`,
     [issuer, northMember, north.tenantId, southMember, south.tenantId]);
+  await provisionFixtureAuthority(adminUrl, [north.tenantId, south.tenantId]);
   northCaseId = await insertCase(north.tenantId, 'SYNTHETIC-LOGIN-001');
   southCaseId = await insertCase(south.tenantId, 'SYNTHETIC-BILLING-002');
 });

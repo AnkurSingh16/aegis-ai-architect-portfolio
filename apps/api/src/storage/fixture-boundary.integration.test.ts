@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
 import { resolveFixture } from './config.js';
-import { createDatabasePool } from './database.js';
+import { createDatabasePool, withSignedFixtureTransaction } from './database.js';
+import { provisionFixtureAuthority } from '../auth/authority-test-provisioning.js';
 import { migrateDatabase } from './migrations.js';
 import { withAuthenticatedTransaction } from '../auth/transaction.js';
 
@@ -30,20 +31,12 @@ const app = createDatabasePool(runtimeUrl, 2);
 let northCaseId: string;
 let southCaseId: string;
 
-/** Inserts a case as the administrator with the tenant set in the same transaction, as the audit trigger requires. */
+/** Inserts a case through the SIGNED fixture authority (fixture key, synthetic identity, granted operator). No trigger or RLS bypass. */
 async function insertCase(tenant: string, caseId: string): Promise<string> {
-  const client = await admin.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query("SELECT set_config('aegis.tenant_id', $1, true)", [tenant]);
-    const row = (await client.query<{ id: string }>(
-      'INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, $2) RETURNING id', [tenant, caseId])).rows[0];
-    await client.query('COMMIT');
-    return row.id;
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
-    throw error;
-  } finally { client.release(); }
+  const fixture = tenant === north.tenantId ? north : south;
+  return withSignedFixtureTransaction(app, fixture, 'case_write', async (client) =>
+    (await client.query<{ id: string }>('INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, $2) RETURNING id',
+      [tenant, caseId])).rows[0].id);
 }
 
 beforeAll(async () => {
@@ -52,6 +45,7 @@ beforeAll(async () => {
     [north.tenantId, north.name, south.tenantId, south.name]);
   await admin.query(`INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ($1, $2, $3, 'reader')`,
     [issuer, memberSubject, north.tenantId]);
+  await provisionFixtureAuthority(adminUrl, [north.tenantId, south.tenantId]);
   northCaseId = await insertCase(north.tenantId, 'SYNTHETIC-LOGIN-001');
   southCaseId = await insertCase(south.tenantId, 'SYNTHETIC-BILLING-002');
 });

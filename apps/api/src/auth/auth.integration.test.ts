@@ -9,6 +9,7 @@ import { resolveFixture } from '../storage/config.js';
 import { migrateDatabase } from '../storage/migrations.js';
 import { provisionFixtureAuthority } from './authority-test-provisioning.js';
 import { withAuthenticatedTransaction } from './transaction.js';
+import { withBoundTransaction } from './authority-session.js';
 import type { VerifiedPrincipal } from './token.js';
 import { provisionMembership } from './memberships.js';
 import type { AnalysisProvider } from '../ai/provider.js';
@@ -351,11 +352,19 @@ describe('authenticated Row-Level Security independently enforces membership', (
     }
   });
 
-  it('keeps memberships SELECT-only and visible solely to the matching verified identity', async () => {
+  it('shows a verified identity only its own membership in its bound tenant (signed authority, positive control)', async () => {
+    const rows = await withBoundTransaction(pool, { issuer, subject: reader, scopes: new Set(['read:cases']), expiresAt: 4102444800 },
+      north.tenantId, 'case_read', async (client) => (await client.query('SELECT issuer,subject,tenant_id,role FROM aegis.memberships')).rows);
+    expect(rows).toEqual([{ issuer, subject: reader, tenant_id: north.tenantId, role: 'reader' }]);
+  });
+
+  it('shows no membership row to raw session settings alone (negative control)', async () => {
     await rawContext({ mode: 'authenticated', issuer, subject: reader }, async (client) => {
-      const memberships = await client.query('SELECT issuer,subject,tenant_id,role FROM aegis.memberships');
-      expect(memberships.rows).toEqual([{ issuer, subject: reader, tenant_id: north.tenantId, role: 'reader' }]);
+      expect((await client.query('SELECT issuer,subject,tenant_id,role FROM aegis.memberships')).rows).toEqual([]);
     });
+  });
+
+  it('keeps memberships SELECT-only for the runtime login', async () => {
     for (const sql of [
       'INSERT INTO aegis.memberships(issuer,subject,tenant_id,role) VALUES($1,$2,$3,\'operator\')',
       'UPDATE aegis.memberships SET role=\'operator\' WHERE issuer=$1 AND subject=$2 AND tenant_id=$3',
@@ -368,8 +377,14 @@ describe('authenticated Row-Level Security independently enforces membership', (
     await expect(rawContext({ mode: 'authenticated', issuer, subject: reader }, (client) => client.query(
       'INSERT INTO aegis.support_cases(tenant_id,synthetic_case_id) VALUES($1,$2)', [north.tenantId, 'SYNTHETIC-LOGIN-001'])))
       .rejects.toMatchObject({ code: '42501' });
+    // RLS filters the target row out of an UPDATE rather than raising an error. The security expectation is that NOTHING changes:
+    // zero rows affected, the stored status unchanged, and no audit row written.
+    const before = (await admin.query<{ status: string }>('SELECT status FROM aegis.support_cases WHERE id=$1', [northId])).rows[0].status;
+    const auditBefore = (await admin.query('SELECT count(*)::int AS n FROM aegis.audit_events WHERE case_id=$1', [northId])).rows[0].n;
     await expect(rawContext({ mode: 'authenticated', issuer, subject: reader }, (client) => client.query(
-      'UPDATE aegis.support_cases SET status=\'resolved\' WHERE id=$1', [northId]))).rejects.toMatchObject({ code: '42501' });
+      'UPDATE aegis.support_cases SET status=\'resolved\' WHERE id=$1', [northId]))).resolves.toMatchObject({ rowCount: 0 });
+    expect((await admin.query<{ status: string }>('SELECT status FROM aegis.support_cases WHERE id=$1', [northId])).rows[0].status).toBe(before);
+    expect((await admin.query('SELECT count(*)::int AS n FROM aegis.audit_events WHERE case_id=$1', [northId])).rows[0].n).toBe(auditBefore);
     await rawContext({ mode: 'authenticated', issuer, subject: operator }, async (client) => {
       expect((await client.query('SELECT * FROM aegis.support_cases WHERE id=$1', [southId])).rows).toEqual([]);
       expect((await client.query('SELECT * FROM aegis.audit_events WHERE case_id=$1', [southId])).rows).toEqual([]);

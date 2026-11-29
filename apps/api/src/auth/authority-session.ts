@@ -8,7 +8,7 @@ import { AuthorizationError } from './token.js';
 // Missing or malformed signing configuration fails closed: no unsigned or fallback authority is ever produced.
 
 /** Operation purposes the application may request. Each maps to one permitted scope and membership rule in the database (migration 028). */
-export type AuthorityPurpose = 'case_read' | 'case_write' | 'investigation_read' | 'investigation_create' | 'investigation_cancel';
+export type AuthorityPurpose = 'case_read' | 'case_write' | 'embedding_write' | 'investigation_read' | 'investigation_create' | 'investigation_cancel';
 
 /** Fixed short lifetime for an assertion. The effective lifetime is the lower of this and the verified token's remaining validity. */
 const MAX_ASSERTION_SECONDS = 300;
@@ -60,7 +60,7 @@ export interface VerifiedIdentity {
 /** Scope ceiling for a purpose. Derived from the identity's scopes; never wider than them. */
 export function scopeCeilingFor(identity: VerifiedIdentity, purpose: AuthorityPurpose): string {
   const relevant = ['read:cases', 'write:cases'].filter((scope) => identity.scopes.has(scope));
-  const needed = purpose === 'case_write' ? 'write:cases' : 'read:cases';
+  const needed = purpose === 'case_write' || purpose === 'embedding_write' ? 'write:cases' : 'read:cases';
   if (!relevant.includes(needed)) throw new AuthorizationError(403);
   return relevant.sort().join(',');
 }

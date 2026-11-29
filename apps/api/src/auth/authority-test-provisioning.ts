@@ -40,6 +40,11 @@ export async function provisionFixtureAuthority(adminUrl: string, tenantIds: rea
         ON CONFLICT DO NOTHING`, [tenantId]);
       await admin.query(`INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ('urn:aegis:fixture', 'synthetic-fixture|cli-operator', $1, 'operator')
         ON CONFLICT (issuer, subject, tenant_id) DO UPDATE SET role = 'operator'`, [tenantId]);
+      // C4: the CI fixture key is explicitly granted the case purposes for each provisioned synthetic tenant, and nothing else.
+      for (const purpose of ['case_read', 'case_write']) {
+        await admin.query(`INSERT INTO aegis_authority.fixture_grants (key_id, issuer, subject, tenant_id, purpose)
+          VALUES ($1, 'urn:aegis:fixture', 'synthetic-fixture|cli-operator', $2, $3) ON CONFLICT DO NOTHING`, [FIXTURE_KEY_ID, tenantId, purpose]);
+      }
     }
   } finally {
     await admin.end();

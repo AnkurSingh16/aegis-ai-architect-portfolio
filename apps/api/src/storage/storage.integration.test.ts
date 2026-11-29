@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Pool } from 'pg';
 import { CaseRepository } from './cases.js';
 import { resolveFixture } from './config.js';
-import { createDatabasePool, verifyRuntimeRole, withTenantTransaction } from './database.js';
+import { createDatabasePool, verifyRuntimeRole, withSignedFixtureTransaction, withTenantTransaction } from './database.js';
 import { migrateDatabase, migrationsDirectory } from './migrations.js';
 import { provisionFixtureAuthority } from '../auth/authority-test-provisioning.js';
 import { withAuthenticatedTransaction } from '../auth/transaction.js';
@@ -273,12 +273,18 @@ describe('default-deny tenant isolation in real SQL', () => {
       await expect(a.read(value)).rejects.toMatchObject({ code: 'invalid_input' });
       await expect(a.update(northId, value)).rejects.toMatchObject({ code: 'invalid_input' });
     }
-    await expect(withTenantTransaction(fixturePool, north, (client) => client.query(
+    // Authority is established first (signed fixture operator). The database's own CHECK constraints are then the refusal under test.
+    await expect(withSignedFixtureTransaction(pool, north, 'case_write', (client) => client.query(
       'INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, $2)', [north.tenantId, 'arbitrary-input'])))
       .rejects.toMatchObject({ code: '23514' });
-    await expect(withTenantTransaction(fixturePool, north, (client) => client.query(
+    await expect(withSignedFixtureTransaction(pool, north, 'case_write', (client) => client.query(
       'UPDATE aegis.support_cases SET status = $1 WHERE id = $2', ['invalid', northId])))
       .rejects.toMatchObject({ code: '23514' });
+    // Authority denial is a separate assertion: the same malformed write without any authority is refused by the database, not by a CHECK.
+    await expect(pool.connect().then(async (client) => {
+      try { await client.query('BEGIN'); await client.query('INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, $2)', [north.tenantId, 'SYNTHETIC-LOGIN-001']); }
+      finally { await client.query('ROLLBACK').catch(() => undefined); client.release(); }
+    })).rejects.toMatchObject({ code: '42501' });
   });
 
   it('clears context after commit and rollback on the same pooled connection', async () => {
@@ -306,12 +312,18 @@ describe('default-deny tenant isolation in real SQL', () => {
     let rolledBackId: string | undefined;
     const before = await a.audit(northId);
     const original = await a.read(northId);
-    await expect(withTenantTransaction(fixturePool, north, async (client) => {
+    await expect(withSignedFixtureTransaction(pool, north, 'case_write', async (client) => {
       rolledBackId = (await client.query('INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, $2) RETURNING id',
         [north.tenantId, 'SYNTHETIC-LOGIN-001'])).rows[0].id;
       await client.query('UPDATE aegis.support_cases SET status = \'resolved\' WHERE id = $1', [northId]);
+      // The mutations happened inside this transaction before the forced rollback: they are visible to it.
+      expect((await client.query<{ status: string }>('SELECT status FROM aegis.support_cases WHERE id = $1', [northId])).rows[0].status).toBe('resolved');
+      expect((await client.query('SELECT 1 FROM aegis.audit_events WHERE case_id = $1', [rolledBackId])).rowCount).toBe(1);
       throw new Error('rollback requested');
     })).rejects.toThrow('rollback requested');
+    // Independent check through the administrator: neither the case nor its audit row survives the rollback.
+    expect((await admin.query('SELECT count(*)::int AS n FROM aegis.support_cases WHERE id = $1', [rolledBackId])).rows[0].n).toBe(0);
+    expect((await admin.query('SELECT count(*)::int AS n FROM aegis.audit_events WHERE case_id = $1', [rolledBackId])).rows[0].n).toBe(0);
     await expect(a.read(rolledBackId)).rejects.toMatchObject({ code: 'not_found' });
     expect(await a.audit(rolledBackId)).toEqual([]);
     expect(await a.audit(northId)).toEqual(before);

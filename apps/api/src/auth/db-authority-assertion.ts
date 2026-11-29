@@ -26,7 +26,7 @@ export const LIMITS = {
   maxLifetimeSeconds: 300,
   fieldCount: 14,
 } as const;
-export const PURPOSES = ['case_read', 'case_write', 'investigation_create', 'investigation_read', 'investigation_cancel',
+export const PURPOSES = ['case_read', 'case_write', 'embedding_write', 'investigation_create', 'investigation_read', 'investigation_cancel',
   'workflow_bookkeeping'] as const;
 export type Purpose = (typeof PURPOSES)[number];
 export const SCOPES = ['read:cases', 'write:cases'] as const;

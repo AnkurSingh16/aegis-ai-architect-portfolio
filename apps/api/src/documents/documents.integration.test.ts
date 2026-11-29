@@ -17,6 +17,7 @@ import { ndcgAtK, recallAtK, reciprocalRank, reciprocalRankFusion } from '../ret
 import type { TenantQueryable } from '../security/tool-approval-store.js';
 import type { PoolClient } from 'pg';
 import { writeFileSync } from 'node:fs';
+import { withBoundTransaction } from '../auth/authority-session.js';
 
 const adminUrl = process.env.TEST_DATABASE_ADMIN_URL;
 const runtimeUrl = process.env.TEST_DATABASE_URL;
@@ -301,24 +302,16 @@ const live = process.env.AEGIS_LIVE_OLLAMA === '1';
 const vectorIssuer = 'https://vector.embed.test/';
 const vectorSubject = `vector-${randomUUID()}`;
 
-/** Authenticated context, the same one document reads use: membership-checked, then tenant-scoped. */
-const runTenant = async <T>(tenantId: string, operation: (client: TenantQueryable) => Promise<T>): Promise<T> => {
-  const client = await runtime.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query(`SELECT set_config('aegis.access_mode', 'authenticated', true),
-      set_config('aegis.principal_issuer', $1, true), set_config('aegis.principal_subject', $2, true)`, [vectorIssuer, vectorSubject]);
-    await client.query("SELECT set_config('aegis.tenant_id', $1, true)", [tenantId]);
-    const result = await operation(client as unknown as TenantQueryable);
-    await client.query('COMMIT');
-    return result;
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
-    throw error;
-  } finally {
-    client.release();
-  }
-};
+/** Verified identity for the vector subject: an operator in both synthetic tenants. Authority is signed per transaction, never raw settings. */
+const vectorIdentity = { issuer: vectorIssuer, subject: vectorSubject, scopes: new Set(['read:cases', 'write:cases']), expiresAt: 4102444800 };
+
+/** Retrieval runs under the case-read purpose, bound to the tenant. */
+const runTenant = <T>(tenantId: string, operation: (client: TenantQueryable) => Promise<T>): Promise<T> =>
+  withBoundTransaction(runtime, vectorIdentity, tenantId, 'case_read', (client) => operation(client as unknown as TenantQueryable));
+
+/** Embedding storage runs under the narrow embedding_write purpose (migration 029). It is not a case-write permission. */
+const runEmbed = <T>(tenantId: string, operation: (client: TenantQueryable) => Promise<T>): Promise<T> =>
+  withBoundTransaction(runtime, vectorIdentity, tenantId, 'embedding_write', (client) => operation(client as unknown as TenantQueryable));
 
 const axis = (index: number) => Array.from({ length: EMBEDDING_DIMENSIONS }, (_, i) => (i === index ? 1 : 0));
 let northChunks: { id: string; source: string }[] = [];
@@ -354,12 +347,12 @@ describe('vector retrieval with row-level tenant isolation', () => {
   });
 
   it('refuses to store an embedding for a chunk that belongs to another tenant', async () => {
-    await expect(runTenant(north.tenantId, (client) => storeChunkEmbeddings(client, north.tenantId,
-      [{ chunkId: southChunks[0].id, vector: axis(5) }]))).rejects.toThrow();
+    await expect(runEmbed(north.tenantId, (client) => storeChunkEmbeddings(client, north.tenantId,
+      [{ chunkId: southChunks[0].id, vector: axis(5) }]))).rejects.toMatchObject({ code: '42501' });
   });
 
   it('stores embeddings for the caller\'s own chunks through the application role', async () => {
-    const stored = await runTenant(north.tenantId, (client) => storeChunkEmbeddings(client, north.tenantId,
+    const stored = await runEmbed(north.tenantId, (client) => storeChunkEmbeddings(client, north.tenantId,
       [{ chunkId: northChunks[2].id, vector: axis(2) }]));
     expect(stored).toBe(1);
   });
@@ -374,7 +367,7 @@ describe.skipIf(!live)('paraphrase retrieval: lexical vs vector vs hybrid (live 
       for (let i = 0; i < chunks.rows.length; i += 8) {
         const batch = chunks.rows.slice(i, i + 8);
         const vectors = await embedTexts(batch.map((row) => row.content), 'search_document');
-        await runTenant(tenant.tenantId, (client) => storeChunkEmbeddings(client, tenant.tenantId,
+        await runEmbed(tenant.tenantId, (client) => storeChunkEmbeddings(client, tenant.tenantId,
           batch.map((row, index) => ({ chunkId: row.id, vector: vectors[index]! }))));
       }
     }
