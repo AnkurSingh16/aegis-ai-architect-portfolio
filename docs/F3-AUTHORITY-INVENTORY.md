@@ -1,5 +1,11 @@
 # F3 authority inventory (Phase B1, step 2, evidence-first)
 
+> **Superseded in part by B1.4 (migration 028).** The statements about `aegis_app` and `aegis_gateway` below describe the state at migration
+> 026. Migration 028 replaces the authority predicates for the named tables with `aegis_authority.bound_grant`, and removes the gateway's
+> membership enumeration. The remaining raw-setting paths are listed in `docs/F3-B1-4-ENFORCEMENT.md`. Its Class A wording is corrected
+> by the runtime evidence cited there: the nested membership policy made the case, tenant and audit predicates principal-bound only through a
+> caller-controlled session value, so they were forgeable (B2), not safely principal-bound.
+
 Status: **static inventory from the migration sources at `0cb778a`**. It is not a live catalogue dump. No PostgreSQL was reachable locally,
 so it does not establish what the database holds. The CI baseline (`apps/api/src/security/f3-baseline.integration.test.ts`) and a catalogue
 dump in a later step are the runtime evidence. Read this as a map of where to look, plus one confirmed finding.
