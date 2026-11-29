@@ -2,7 +2,8 @@ import type { Pool } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { triageCase } from '../triage.js';
 import type { DevelopmentFixture } from './config.js';
-import { withTenantTransaction } from './database.js';
+import { withSignedFixtureTransaction } from './database.js';
+import type { AuthorityPurpose } from '../auth/authority-session.js';
 import { CaseStorageError, validateCaseId, validateStatus, validateSyntheticCase, type StoredCase, type AuditEvent } from './models.js';
 import { createCase, listCases, readCase, updateCase } from './queries.js';
 export * from './models.js';
@@ -14,10 +15,12 @@ export class CaseRepository {
   constructor(private readonly pool: Pool, private readonly fixture: DevelopmentFixture,
     private readonly log: StorageLog = (event) => console.error(JSON.stringify(event))) {}
 
-  private async run<T>(operation: string, execute: Parameters<typeof withTenantTransaction<T>>[2]): Promise<T> {
+  private async run<T>(operation: string, execute: (client: import('pg').PoolClient) => Promise<T>): Promise<T> {
     const operationId = randomUUID();
     try {
-      const result = await withTenantTransaction(this.pool, this.fixture, execute);
+      // Each operation requests only the authority it needs: writes need the operator grant, reads and audit need read access.
+      const purpose: AuthorityPurpose = operation === 'create' || operation === 'update' ? 'case_write' : 'case_read';
+      const result = await withSignedFixtureTransaction(this.pool, this.fixture, purpose, execute);
       this.log({ event: 'case_storage', operation, operationId, outcome: 'success' });
       return result;
     } catch (error) {

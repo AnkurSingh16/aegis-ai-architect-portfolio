@@ -9,6 +9,7 @@ import { CaseRepository } from './cases.js';
 import { resolveFixture } from './config.js';
 import { createDatabasePool, verifyRuntimeRole, withTenantTransaction } from './database.js';
 import { migrateDatabase, migrationsDirectory } from './migrations.js';
+import { provisionFixtureAuthority } from '../auth/authority-test-provisioning.js';
 import { withAuthenticatedTransaction } from '../auth/transaction.js';
 import type { VerifiedPrincipal } from '../auth/token.js';
 
@@ -39,8 +40,8 @@ function createFixturePool(max: number): Pool {
 const fixturePool = createFixturePool(4);
 const fixtureSingle = createFixturePool(1);
 const admin = new Pool({ connectionString: adminUrl, max: 1 });
-const a = new CaseRepository(fixturePool, north, log);
-const b = new CaseRepository(fixturePool, south, log);
+const a = new CaseRepository(pool, north, log);
+const b = new CaseRepository(pool, south, log);
 let northId: string;
 let southId: string;
 const documentIssuer = 'https://synthetic-docs.auth0.example/';
@@ -64,7 +65,7 @@ const chunks = {
 };
 
 function documentPrincipal(subject: string): VerifiedPrincipal {
-  return { issuer: documentIssuer, subject, scopes: new Set(['read:cases']) };
+  return { issuer: documentIssuer, subject, scopes: new Set(['read:cases']), expiresAt: 4102444800 };
 }
 
 async function rawDocumentContext(context: { mode?: string; issuer?: string; subject?: string; tenant?: string },
@@ -81,6 +82,7 @@ async function rawDocumentContext(context: { mode?: string; issuer?: string; sub
 
 beforeAll(async () => {
   await migrateDatabase(adminUrl, password, ingestionPassword);
+  await provisionFixtureAuthority(adminUrl, [north.tenantId, south.tenantId]);
   await verifyRuntimeRole(pool);
   await admin.query(`INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES
     ($1,$2,$3,'reader'), ($1,$4,$5,'reader')`,
@@ -201,7 +203,7 @@ describe('real PostgreSQL persistence and role boundary', () => {
   it('persists synthetic cases across independent pools and retains deterministic triage', async () => {
     const updated = await a.update(northId, 'in_progress');
     expect(updated).toMatchObject({ id: northId, tenant_id: north.tenantId, status: 'in_progress' });
-    const anotherPool = createFixturePool(1);
+    const anotherPool = createDatabasePool(runtimeUrl, 1);
     try {
       expect(await new CaseRepository(anotherPool, north, log).read(northId)).toMatchObject({ status: 'in_progress' });
       expect(await a.triage(northId)).toMatchObject({ mode: 'synthetic-mock', caseId: 'SYNTHETIC-LOGIN-001' });
@@ -297,7 +299,7 @@ describe('default-deny tenant isolation in real SQL', () => {
       await client.query('SELECT * FROM aegis.support_cases');
     })).rejects.toMatchObject({ code: '22P02' });
     expect((await single.query('SELECT * FROM aegis.tenants')).rows).toEqual([]);
-    expect(await new CaseRepository(fixtureSingle, south, log).read(southId)).toMatchObject({ tenant_id: south.tenantId });
+    expect(await new CaseRepository(single, south, log).read(southId)).toMatchObject({ tenant_id: south.tenantId });
   });
 
   it('rolls back case creation, update and audit records together', async () => {

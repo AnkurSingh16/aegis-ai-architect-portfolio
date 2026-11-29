@@ -59,9 +59,16 @@ describe('effective catalogue (sanitised, CI-retrieved)', () => {
     const extensions = await rows(`SELECT e.extname AS name, e.extversion AS version, n.nspname AS schema FROM pg_extension e
       JOIN pg_namespace n ON n.oid = e.extnamespace ORDER BY 1`);
     const configuration = await rows<{ key_rows: number }>(`SELECT count(*)::int AS key_rows FROM aegis_authority.keys`);
-    const catalogue = { captured: 'after migrations 001-027', roles, memberships, tables, policies, tableGrants, columnGrants, functions,
-      executeGrants, schemas, schemaGrants, triggers, extensions, authorityKeyRowCount: configuration[0].key_rows };
-    console.log(`AEGIS_CATALOGUE_BEGIN ${JSON.stringify(catalogue)} AEGIS_CATALOGUE_END`);
+    const applied = await rows<{ version: string }>('SELECT version FROM aegis_migrations.versions ORDER BY version');
+    const sections: Record<string, unknown[]> = { roles, memberships, tables, policies, tableGrants, columnGrants, functions, executeGrants,
+      schemas, schemaGrants, triggers, extensions, applied: applied.map((r) => ({ version: r.version })),
+      authorityKeyRowCount: [{ rows: configuration[0].key_rows }] };
+    // One short line per row. A single very long console line was dropped from the CI log, so each row is emitted on its own line.
+    console.log('AEGIS_CATALOGUE_BEGIN');
+    for (const [section, list] of Object.entries(sections)) {
+      for (const row of list) console.log(`AEGIS_CATALOGUE_ROW ${JSON.stringify({ section, row })}`);
+    }
+    console.log('AEGIS_CATALOGUE_END');
     expect(policies.length).toBeGreaterThan(0);
     expect(functions.some((f) => /verify_assertion/.test(f.signature))).toBe(true);
   });

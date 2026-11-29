@@ -1,3 +1,4 @@
+import { boundRunner } from '../../auth/authority-session.js';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
@@ -69,7 +70,7 @@ describe('investigation end to end (real PostgreSQL, real corpus)', () => {
     expect(result.rows[0].citations.every((c) => c.ref.startsWith('SYNTHETIC-NORTH-'))).toBe(true);
     expect(result.rows[0].answer.length).toBeGreaterThan(20);
     expect(await count(`SELECT count(*)::text AS n FROM aegis.agent_outbox WHERE execution_id = $1 AND status <> 'delivered'`, [started.executionId])).toBe(0);
-    const view = await readInvestigation(((t: string, op: never) => withMessagingContext(h.pools.gateway, { tenantId: t }, op)) as never,
+    const view = await readInvestigation(boundRunner(h.pools.gateway, readerPrincipal()) as never,
       readerPrincipal(), { tenantId: NORTH, executionId: started.executionId });
     expect(view.result?.verdict).toBe('answered');
     expect(view.status).toBe('succeeded');
@@ -103,12 +104,11 @@ describe('investigation end to end (real PostgreSQL, real corpus)', () => {
   });
 
   it('cancellation requested before intake is applied by the claim, and nothing is dispatched', async () => {
-    const run = (t: string, op: never) => withMessagingContext(h.pools.gateway, { tenantId: t }, op);
     await member('cancel-user', NORTH);
     await member('cancel-user', NORTH);
     await member('cancel-user', NORTH);
-    const submitted = await submitInvestigation(run as never, readerPrincipal('cancel-user'), { tenantId: NORTH, idempotencyKey: randomUUID(), question: QUESTION });
-    const cancelled = await requestCancellation(run as never, readerPrincipal('cancel-user'), { tenantId: NORTH, executionId: submitted.executionId, reason: 'user_request' });
+    const submitted = await submitInvestigation(boundRunner(h.pools.gateway, readerPrincipal('cancel-user')), readerPrincipal('cancel-user'), { tenantId: NORTH, idempotencyKey: randomUUID(), question: QUESTION });
+    const cancelled = await requestCancellation(boundRunner(h.pools.gateway, readerPrincipal('cancel-user')), readerPrincipal('cancel-user'), { tenantId: NORTH, executionId: submitted.executionId, reason: 'user_request' });
     expect(cancelled.accepted).toBe(true);
     const outcome = await withMessagingContext(h.pools.orchestrator, { tenantId: NORTH }, (c) => startInvestigationInTx(c, {}, {
       tenantId: NORTH, executionId: submitted.executionId, orchestrator: { spiffeId: SPIFFE.orchestrator, instance: 'test' } }));
@@ -120,9 +120,8 @@ describe('investigation end to end (real PostgreSQL, real corpus)', () => {
 
   it('a result that arrives after cancellation is consumed and discarded: no further step is dispatched', async () => {
     const started = await startInvestigation(h, { tenantId: NORTH, question: QUESTION });
-    const run = (t: string, op: never) => withMessagingContext(h.pools.gateway, { tenantId: t }, op);
     // The triage request is in flight. Cancel while it is processed.
-    await requestCancellation(run as never, readerPrincipal(), { tenantId: NORTH, executionId: started.executionId, reason: 'user_request' });
+    await requestCancellation(boundRunner(h.pools.gateway, readerPrincipal()), readerPrincipal(), { tenantId: NORTH, executionId: started.executionId, reason: 'user_request' });
     await drain();
     const row = await h.adminPool.query<{ status: string; workflow_stage: string }>('SELECT status, workflow_stage FROM aegis.agent_executions WHERE execution_id = $1', [started.executionId]);
     expect(row.rows[0]).toEqual({ status: 'cancelled', workflow_stage: 'cancelled' });
@@ -132,36 +131,36 @@ describe('investigation end to end (real PostgreSQL, real corpus)', () => {
 });
 
 describe('gateway: authenticated origin, membership, idempotency and principal binding', () => {
-  const run = (t: string, op: never) => withMessagingContext(h.pools.gateway, { tenantId: t }, op);
   it('refuses a principal without the read scope, a non-member, and a foreign tenant', async () => {
-    await expect(submitInvestigation(run as never, { issuer: TEST_ISSUER, subject: 'test-reader', scopes: new Set() },
+    const noScope = { issuer: TEST_ISSUER, subject: 'test-reader', scopes: new Set<string>(), expiresAt: 4102444800 };
+    await expect(submitInvestigation(boundRunner(h.pools.gateway, noScope), noScope,
       { tenantId: NORTH, idempotencyKey: randomUUID(), question: QUESTION })).rejects.toMatchObject({ code: 'forbidden' });
-    await expect(submitInvestigation(run as never, readerPrincipal('stranger'), { tenantId: NORTH, idempotencyKey: randomUUID(), question: QUESTION }))
+    await expect(submitInvestigation(boundRunner(h.pools.gateway, readerPrincipal('stranger')), readerPrincipal('stranger'), { tenantId: NORTH, idempotencyKey: randomUUID(), question: QUESTION }))
       .rejects.toMatchObject({ code: 'forbidden' });
     await h.adminPool.query(`DELETE FROM aegis.memberships WHERE subject = 'reader-only-north'`);
     await h.adminPool.query(`INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ($1, 'reader-only-north', $2, 'reader') ON CONFLICT DO NOTHING`, [TEST_ISSUER, NORTH]);
-    await expect(submitInvestigation(run as never, readerPrincipal('reader-only-north'), { tenantId: SOUTH, idempotencyKey: randomUUID(), question: QUESTION }))
+    await expect(submitInvestigation(boundRunner(h.pools.gateway, readerPrincipal('reader-only-north')), readerPrincipal('reader-only-north'), { tenantId: SOUTH, idempotencyKey: randomUUID(), question: QUESTION }))
       .rejects.toMatchObject({ code: 'forbidden' });
   });
 
   it('an idempotent retry returns the same execution; another principal cannot reuse the key', async () => {
     const key = randomUUID();
     await member('retry-user', NORTH);
-    const first = await submitInvestigation(run as never, readerPrincipal('retry-user'), { tenantId: NORTH, idempotencyKey: key, question: QUESTION });
-    const again = await submitInvestigation(run as never, readerPrincipal('retry-user'), { tenantId: NORTH, idempotencyKey: key, question: QUESTION });
+    const first = await submitInvestigation(boundRunner(h.pools.gateway, readerPrincipal('retry-user')), readerPrincipal('retry-user'), { tenantId: NORTH, idempotencyKey: key, question: QUESTION });
+    const again = await submitInvestigation(boundRunner(h.pools.gateway, readerPrincipal('retry-user')), readerPrincipal('retry-user'), { tenantId: NORTH, idempotencyKey: key, question: QUESTION });
     expect(again).toEqual({ executionId: first.executionId, created: false });
     await h.adminPool.query(`INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ($1, 'other-user', $2, 'reader') ON CONFLICT DO NOTHING`, [TEST_ISSUER, NORTH]);
-    await expect(submitInvestigation(run as never, readerPrincipal('other-user'), { tenantId: NORTH, idempotencyKey: key, question: QUESTION }))
+    await expect(submitInvestigation(boundRunner(h.pools.gateway, readerPrincipal('other-user')), readerPrincipal('other-user'), { tenantId: NORTH, idempotencyKey: key, question: QUESTION }))
       .rejects.toMatchObject({ code: 'idempotency_conflict' });
   });
 
   it('another principal cannot read or cancel an execution, and receives the same answer as for a missing one', async () => {
     await member('owner-user', NORTH);
     await member('other-user', NORTH);
-    const mine = await submitInvestigation(run as never, readerPrincipal('owner-user'), { tenantId: NORTH, idempotencyKey: randomUUID(), question: QUESTION });
-    await expect(readInvestigation(run as never, readerPrincipal('other-user'), { tenantId: NORTH, executionId: mine.executionId }))
+    const mine = await submitInvestigation(boundRunner(h.pools.gateway, readerPrincipal('owner-user')), readerPrincipal('owner-user'), { tenantId: NORTH, idempotencyKey: randomUUID(), question: QUESTION });
+    await expect(readInvestigation(boundRunner(h.pools.gateway, readerPrincipal('other-user')), readerPrincipal('other-user'), { tenantId: NORTH, executionId: mine.executionId }))
       .rejects.toMatchObject({ code: 'not_found' });
-    await expect(requestCancellation(run as never, readerPrincipal('other-user'), { tenantId: NORTH, executionId: mine.executionId, reason: 'user_request' }))
+    await expect(requestCancellation(boundRunner(h.pools.gateway, readerPrincipal('other-user')), readerPrincipal('other-user'), { tenantId: NORTH, executionId: mine.executionId, reason: 'user_request' }))
       .rejects.toMatchObject({ code: 'not_found' });
   });
 

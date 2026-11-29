@@ -52,7 +52,7 @@ const southSubject = `${prefix}|south`;
 const admin = new Pool({ connectionString: adminUrl, max: 1 });
 const runtime = createDatabasePool(runtimeUrl, 2);
 const ingestion = new Pool({ connectionString: ingestionUrl, max: 1 });
-const principal = (subject: string): VerifiedPrincipal => ({ issuer, subject, scopes: new Set(['read:cases']) });
+const principal = (subject: string): VerifiedPrincipal => ({ issuer, subject, scopes: new Set(['read:cases']), expiresAt: 4102444800 });
 
 beforeAll(async () => {
   await migrateDatabase(adminUrl, runtimePassword, ingestionPassword);

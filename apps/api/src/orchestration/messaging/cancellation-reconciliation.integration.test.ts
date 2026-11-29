@@ -1,3 +1,4 @@
+import { boundRunner } from '../../auth/authority-session.js';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
@@ -41,7 +42,6 @@ afterAll(async () => {
   if (h) await closeHarness(h);
 });
 
-const run = (tenant: string, op: never) => withMessagingContext(h.pools.gateway, { tenantId: tenant }, op);
 /** Runs SQL as one participant's own database role, bound to the tenant, exactly as the runtime does. */
 const asAgent = <T>(agent: AgentName, tenant: string, op: (client: TenantQueryable) => Promise<T>): Promise<T> =>
   withMessagingContext(h.pools[agent], { tenantId: tenant }, op as never) as Promise<T>;
@@ -51,7 +51,7 @@ const state = async (executionId: string) => (await h.adminPool.query<{ status: 
   'SELECT status, workflow_stage, cancel_requested, lease_agent_id, fencing_token::text FROM aegis.agent_executions WHERE execution_id = $1',
   [executionId])).rows[0];
 const reconcile = (limit?: number) => reconcileCancellations(h.pools.orchestrator, hooks, { instance: 'reconciler-test', limit });
-const cancel = (tenant: string, executionId: string) => requestCancellation(run as never, readerPrincipal(), { tenantId: tenant, executionId,
+const cancel = (tenant: string, executionId: string) => requestCancellation(boundRunner(h.pools.gateway, readerPrincipal()), readerPrincipal(), { tenantId: tenant, executionId,
   reason: 'user_request' });
 const dispatch = (agent: AgentName) => dispatchOnce({ pool: h.pools[agent], agentId: agent, instance: `${agent}-cr`,
   egressUrl: stubs[agent].url, leaseSeconds: 30, batchSize: 20, deliveryTimeoutMs: 10000, telemetry });
@@ -81,7 +81,7 @@ async function pumpUntil(condition: () => Promise<boolean>, agents: AgentName[])
 
 describe('A. cancellation before any work starts', () => {
   it('is finalised by reconciliation with no message and no grant, and a second cycle changes nothing', async () => {
-    const submitted = await submitInvestigation(run as never, readerPrincipal(), { tenantId: NORTH, idempotencyKey: randomUUID(), question: QUESTION });
+    const submitted = await submitInvestigation(boundRunner(h.pools.gateway, readerPrincipal()), readerPrincipal(), { tenantId: NORTH, idempotencyKey: randomUUID(), question: QUESTION });
     expect((await cancel(NORTH, submitted.executionId)).accepted).toBe(true);
     expect((await state(submitted.executionId)).status).toBe('pending');
     expect(await reconcile()).toMatchObject({ applied: 1 });

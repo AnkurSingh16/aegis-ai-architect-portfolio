@@ -7,6 +7,7 @@ import { CaseRepository } from '../storage/cases.js';
 import { createDatabasePool, verifyRuntimeRole } from '../storage/database.js';
 import { resolveFixture } from '../storage/config.js';
 import { migrateDatabase } from '../storage/migrations.js';
+import { provisionFixtureAuthority } from './authority-test-provisioning.js';
 import { withAuthenticatedTransaction } from './transaction.js';
 import type { VerifiedPrincipal } from './token.js';
 import { provisionMembership } from './memberships.js';
@@ -33,7 +34,6 @@ const other = `${prefix}|south`;
 const admin = new Pool({ connectionString: adminUrl, max: 1 });
 const pool = createDatabasePool(runtimeUrl, 4);
 // Case storage in fixture mode runs as the restricted aegis_fixture role (migration 020), applied at connection start.
-const fixturePool = new Pool({ connectionString: adminUrl, max: 4, options: '-c role=aegis_fixture' });
 let app: ReturnType<typeof createApp>;
 let analysisProvider: AnalysisProvider;
 let key: Awaited<ReturnType<typeof generateKeyPair>>;
@@ -43,7 +43,7 @@ let errorLog: ReturnType<typeof vi.spyOn>;
 let successLog: ReturnType<typeof vi.spyOn>;
 
 function principal(subject = operator, scopes = ['read:cases', 'write:cases']): VerifiedPrincipal {
-  return { issuer, subject, scopes: new Set(scopes) };
+  return { issuer, subject, scopes: new Set(scopes), expiresAt: 4102444800 };
 }
 async function token(subject = operator, scope = 'read:cases write:cases', extra = {}) {
   return `Bearer ${await new SignJWT({ iss: issuer, aud: audience, sub: subject,
@@ -69,12 +69,13 @@ beforeAll(async () => {
   errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
   successLog = vi.spyOn(console, 'info').mockImplementation(() => {});
   await migrateDatabase(adminUrl, password, ingestionPassword);
+  await provisionFixtureAuthority(adminUrl, [north.tenantId, south.tenantId]);
   await verifyRuntimeRole(pool);
   await membership(operator, north.tenantId, 'operator');
   await membership(reader, north.tenantId, 'reader');
   await membership(other, south.tenantId, 'operator');
-  northId = (await new CaseRepository(fixturePool, north, () => {}).create('SYNTHETIC-LOGIN-001')).id;
-  southId = (await new CaseRepository(fixturePool, south, () => {}).create('SYNTHETIC-BILLING-002')).id;
+  northId = (await new CaseRepository(pool, north, () => {}).create('SYNTHETIC-LOGIN-001')).id;
+  southId = (await new CaseRepository(pool, south, () => {}).create('SYNTHETIC-BILLING-002')).id;
   key = await generateKeyPair('RS256');
   analysisProvider = { analyze: vi.fn(async (stored) => analysisFor(stored.id)) };
   app = createApp({ authConfig: { issuer, audience, databaseUrl: runtimeUrl },
@@ -86,7 +87,7 @@ beforeEach(() => { errorLog?.mockClear(); successLog?.mockClear(); if (analysisP
 afterAll(async () => {
   if (app) await app.close();
   try { await admin.query('DELETE FROM aegis.memberships WHERE issuer = $1 AND subject LIKE $2', [issuer, `${prefix}|%`]); }
-  finally { await Promise.all([fixturePool.end(), pool.end(), admin.end()]); errorLog?.mockRestore(); successLog?.mockRestore(); }
+  finally { await Promise.all([pool.end(), admin.end()]); errorLog?.mockRestore(); successLog?.mockRestore(); }
 });
 
 describe('authenticated HTTP with real PostgreSQL membership authorization', () => {
@@ -146,7 +147,7 @@ describe('authenticated HTTP with real PostgreSQL membership authorization', () 
     expect(created.statusCode).toBe(201); const id = created.json().id as string;
     const updated = await app.inject({ method: 'PATCH', url: `${casePath(north.tenantId, id)}/status`, headers: { authorization }, payload: { status: 'resolved' } });
     expect(updated.statusCode).toBe(200); expect(updated.json()).toMatchObject({ id, status: 'resolved', tenant_id: north.tenantId });
-    expect(await new CaseRepository(fixturePool, north, () => {}).audit(id)).toMatchObject([
+    expect(await new CaseRepository(pool, north, () => {}).audit(id)).toMatchObject([
       { action: 'case.created', new_status: 'open' }, { action: 'case.updated', previous_status: 'open', new_status: 'resolved' },
     ]);
   });
@@ -267,7 +268,7 @@ describe('authenticated HTTP with real PostgreSQL membership authorization', () 
     const update = await app.inject({ method: 'PATCH', url: `${casePath(north.tenantId, southId)}/status`, headers: { authorization }, payload: { status: 'resolved' } });
     expect(read.statusCode).toBe(404); expect(update.statusCode).toBe(404);
     expect(read.json()).toEqual({ error: 'Case not found.' });
-    expect((await new CaseRepository(fixturePool, south, () => {}).read(southId)).status).toBe('open');
+    expect((await new CaseRepository(pool, south, () => {}).read(southId)).status).toBe('open');
   });
 
   it('does not accept tenant authorization from headers, query parameters or request bodies', async () => {

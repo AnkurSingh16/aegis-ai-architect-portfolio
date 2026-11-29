@@ -3,6 +3,7 @@ import { createDatabasePool } from '../../storage/database.js';
 import { requeueDeadMessage, purgeDelivered } from './outbox.js';
 import { withMessagingContext } from './context.js';
 import { createMessagingTelemetry } from './telemetry.js';
+import { boundRunner } from '../../auth/authority-session.js';
 import { submitInvestigation, type Principal } from '../../investigation/gateway.js';
 import { createHash } from 'node:crypto';
 import { randomUUID } from 'node:crypto';
@@ -85,11 +86,10 @@ async function submit(): Promise<unknown> {
   const tenantId = requireUuid('tenant');
   const question = flag('question') ?? '';
   const subject = flag('subject') ?? 'synthetic-acceptance-user';
-  const principal: Principal = { issuer: 'synthetic-acceptance', subject, scopes: new Set(['read:cases']) };
+  const principal: Principal = { issuer: 'synthetic-acceptance', subject, scopes: new Set(['read:cases']), expiresAt: 4102444800 };
   const pool = poolFrom('DATABASE_GATEWAY_URL');
   try {
-    const run = (tenant: string, op: never) => withMessagingContext(pool, { tenantId: tenant }, op);
-    return await submitInvestigation(run as never, principal, { tenantId, idempotencyKey: flag('idempotency-key') ?? randomUUID(), question });
+    return await submitInvestigation(boundRunner(pool, principal), principal, { tenantId, idempotencyKey: flag('idempotency-key') ?? randomUUID(), question });
   } finally {
     await pool.end();
   }

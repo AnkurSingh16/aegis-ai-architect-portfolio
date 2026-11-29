@@ -40,7 +40,7 @@ const subject = `${prefix}|operator`;
 const admin = new Pool({ connectionString: adminUrl, max: 1 });
 const runtime = createDatabasePool(runtimeUrl, 2);
 const ingestion = new Pool({ connectionString: ingestionUrl, max: 1 });
-const principal: VerifiedPrincipal = { issuer, subject, scopes: new Set(['read:cases', 'write:cases']) };
+const principal: VerifiedPrincipal = { issuer, subject, scopes: new Set(['read:cases', 'write:cases']), expiresAt: 4102444800 };
 const run: ClientRunner = (operation) => withAuthenticatedTransaction(runtime, principal, north.tenantId, 'read:cases', operation);
 const embedQuery = async (query: string) => (await embedTexts([query], 'search_query'))[0]!;
 const retrieve = vectorEvidenceRetriever({ run, tenantId: north.tenantId, embedQuery, topK: 5 });

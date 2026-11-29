@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import type { TenantRunner } from '../security/tool-approval-store.js';
+import type { AuthorityRunner } from './gateway.js';
 import { GatewayError, INVESTIGATION_LIMITS, INVESTIGATION_SCOPES, type Principal, principalDigest, readInvestigation,
   requestCancellation, submitInvestigation, validateQuestion } from './gateway.js';
 
@@ -8,8 +8,8 @@ const NORTH = '10000000-0000-4000-8000-000000000001';
 const EXECUTION = '30000000-0000-4000-8000-000000000003';
 const KEY = '40000000-0000-4000-8000-000000000004';
 const ISSUER = 'https://issuer.synthetic.test';
-const owner: Principal = { issuer: ISSUER, subject: 'reader-north', scopes: new Set(['read:cases']) };
-const stranger: Principal = { issuer: ISSUER, subject: 'reader-other', scopes: new Set(['read:cases']) };
+const owner: Principal = { issuer: ISSUER, subject: 'reader-north', scopes: new Set(['read:cases']), expiresAt: 4102444800 };
+const stranger: Principal = { issuer: ISSUER, subject: 'reader-other', scopes: new Set(['read:cases']), expiresAt: 4102444800 };
 
 type Row = Record<string, unknown>;
 type Responder = (sql: string, values: unknown[]) => { rows: Row[]; rowCount: number | null };
@@ -22,14 +22,14 @@ function scriptedRunner(respond: Responder) {
     calls.push({ sql, values: [...values] });
     return respond(sql, [...values]);
   };
-  const run = (async (_tenantId: string, operation: (client: { query: typeof query }) => Promise<unknown>) => {
+  const run = (async (_tenantId: string, _purpose: string, operation: (client: { query: typeof query }) => Promise<unknown>) => {
     runs += 1;
     return operation({ query });
-  }) as unknown as TenantRunner;
+  }) as unknown as AuthorityRunner;
   return { run, calls, runs: () => runs };
 }
 
-const membership = (role: string): Responder => (sql) => (sql.includes('aegis.memberships')
+const membership = (role: string): Responder => (sql) => (sql.includes('bound_grant')
   ? { rows: [{ role }], rowCount: 1 } : { rows: [], rowCount: 0 });
 
 const digestOf = (principal: Principal) => principalDigest(principal.issuer, principal.subject);
@@ -63,7 +63,7 @@ describe('principal digest', () => {
 describe('submitInvestigation', () => {
   it('refuses a principal without the read scope before touching the database', async () => {
     const script = scriptedRunner(membership('reader'));
-    const noScope: Principal = { ...owner, scopes: new Set(['case:read']) };
+    const noScope: Principal = { ...owner, scopes: new Set(['case:read']), expiresAt: 4102444800 };
     await expect(submitInvestigation(script.run, noScope, { tenantId: NORTH, idempotencyKey: KEY, question: 'q' }))
       .rejects.toMatchObject({ code: 'forbidden' });
     expect(script.runs()).toBe(0);
@@ -87,7 +87,7 @@ describe('submitInvestigation', () => {
 
   it('creates the execution with the server-side scope ceiling and the principal digest, never request-supplied values', async () => {
     const script = scriptedRunner((sql) => {
-      if (sql.includes('aegis.memberships')) return { rows: [{ role: 'reader' }], rowCount: 1 };
+      if (sql.includes('bound_grant')) return { rows: [{ role: 'reader', principal_ref: digestOf(owner) }], rowCount: 1 };
       if (sql.includes('INSERT INTO aegis.agent_executions')) return { rows: [{ execution_id: EXECUTION }], rowCount: 1 };
       return { rows: [], rowCount: 1 };
     });
@@ -107,7 +107,7 @@ describe('submitInvestigation', () => {
 
   it('returns the same execution on an idempotent retry by the same principal, and writes no second request', async () => {
     const script = scriptedRunner((sql) => {
-      if (sql.includes('aegis.memberships')) return { rows: [{ role: 'operator' }], rowCount: 1 };
+      if (sql.includes('bound_grant')) return { rows: [{ role: 'operator', principal_ref: digestOf(owner) }], rowCount: 1 };
       if (sql.includes('INSERT INTO aegis.agent_executions')) return { rows: [], rowCount: 0 };
       return { rows: [{ execution_id: EXECUTION, principal_ref: digestOf(owner), question_digest: sha256('q') }], rowCount: 1 };
     });
@@ -118,7 +118,7 @@ describe('submitInvestigation', () => {
 
   it('refuses an idempotency key replayed with a different question instead of returning the first execution', async () => {
     const script = scriptedRunner((sql) => {
-      if (sql.includes('aegis.memberships')) return { rows: [{ role: 'operator' }], rowCount: 1 };
+      if (sql.includes('bound_grant')) return { rows: [{ role: 'operator', principal_ref: digestOf(owner) }], rowCount: 1 };
       if (sql.includes('INSERT INTO aegis.agent_executions')) return { rows: [], rowCount: 0 };
       return { rows: [{ execution_id: EXECUTION, principal_ref: digestOf(owner), question_digest: sha256('the original question') }], rowCount: 1 };
     });
@@ -129,7 +129,7 @@ describe('submitInvestigation', () => {
 
   it('refuses reuse of an idempotency key by a different principal', async () => {
     const script = scriptedRunner((sql) => {
-      if (sql.includes('aegis.memberships')) return { rows: [{ role: 'reader' }], rowCount: 1 };
+      if (sql.includes('bound_grant')) return { rows: [{ role: 'reader', principal_ref: digestOf(stranger) }], rowCount: 1 };
       if (sql.includes('INSERT INTO aegis.agent_executions')) return { rows: [], rowCount: 0 };
       return { rows: [{ execution_id: EXECUTION, principal_ref: digestOf(owner) }], rowCount: 1 };
     });
@@ -137,11 +137,11 @@ describe('submitInvestigation', () => {
       .rejects.toMatchObject({ code: 'idempotency_conflict' });
   });
 
-  it('reports unavailable when a conflicting key cannot be read back', async () => {
-    const script = scriptedRunner((sql) => (sql.includes('aegis.memberships') ? { rows: [{ role: 'reader' }], rowCount: 1 }
+  it('reports a conflict, not unavailable, when a conflicting key is not visible to the caller', async () => {
+    const script = scriptedRunner((sql) => (sql.includes('bound_grant') ? { rows: [{ role: 'reader', principal_ref: digestOf(owner) }], rowCount: 1 }
       : { rows: [], rowCount: 0 }));
     await expect(submitInvestigation(script.run, owner, { tenantId: NORTH, idempotencyKey: KEY, question: 'q' }))
-      .rejects.toMatchObject({ code: 'unavailable' });
+      .rejects.toMatchObject({ code: 'idempotency_conflict' });
   });
 });
 
@@ -150,7 +150,7 @@ describe('readInvestigation', () => {
     principal_ref: principalRef });
 
   it('reports another principal’s execution as not found without disclosing it', async () => {
-    const script = scriptedRunner((sql) => (sql.includes('aegis.memberships') ? { rows: [{ role: 'reader' }], rowCount: 1 }
+    const script = scriptedRunner((sql) => (sql.includes('bound_grant') ? { rows: [{ role: 'reader', principal_ref: digestOf(stranger) }], rowCount: 1 }
       : sql.includes('FROM aegis.agent_executions') ? { rows: [row(digestOf(owner))], rowCount: 1 } : { rows: [], rowCount: 0 }));
     await expect(readInvestigation(script.run, stranger, { tenantId: NORTH, executionId: EXECUTION }))
       .rejects.toMatchObject({ code: 'not_found' });
@@ -158,14 +158,14 @@ describe('readInvestigation', () => {
   });
 
   it('reports a missing execution as not found', async () => {
-    const script = scriptedRunner((sql) => (sql.includes('aegis.memberships') ? { rows: [{ role: 'reader' }], rowCount: 1 }
+    const script = scriptedRunner((sql) => (sql.includes('bound_grant') ? { rows: [{ role: 'reader', principal_ref: digestOf(owner) }], rowCount: 1 }
       : { rows: [], rowCount: 0 }));
     await expect(readInvestigation(script.run, owner, { tenantId: NORTH, executionId: EXECUTION }))
       .rejects.toMatchObject({ code: 'not_found' });
   });
 
   it('returns the owner’s stage and a null result while no result is stored', async () => {
-    const script = scriptedRunner((sql) => (sql.includes('aegis.memberships') ? { rows: [{ role: 'reader' }], rowCount: 1 }
+    const script = scriptedRunner((sql) => (sql.includes('bound_grant') ? { rows: [{ role: 'reader', principal_ref: digestOf(owner) }], rowCount: 1 }
       : sql.includes('FROM aegis.agent_executions') ? { rows: [row(digestOf(owner))], rowCount: 1 } : { rows: [], rowCount: 0 }));
     expect(await readInvestigation(script.run, owner, { tenantId: NORTH, executionId: EXECUTION })).toEqual({
       executionId: EXECUTION, stage: 'review', status: 'running', cancelRequested: false, result: null });
@@ -173,7 +173,7 @@ describe('readInvestigation', () => {
 
   it('maps a stored result for the owner, including a refusal with its reason', async () => {
     const script = scriptedRunner((sql) => {
-      if (sql.includes('aegis.memberships')) return { rows: [{ role: 'reader' }], rowCount: 1 };
+      if (sql.includes('bound_grant')) return { rows: [{ role: 'reader', principal_ref: digestOf(owner) }], rowCount: 1 };
       if (sql.includes('FROM aegis.agent_executions')) return { rows: [row(digestOf(owner), 'succeeded')], rowCount: 1 };
       return { rows: [{ verdict: 'insufficient', answer: null, citations: [], reviewer_decision: 'rejected',
         failure_reason: 'no_supported_evidence' }], rowCount: 1 };
@@ -185,7 +185,7 @@ describe('readInvestigation', () => {
 
   it('requires the read scope and well-formed identifiers', async () => {
     const script = scriptedRunner(membership('reader'));
-    await expect(readInvestigation(script.run, { ...owner, scopes: new Set() }, { tenantId: NORTH, executionId: EXECUTION }))
+    await expect(readInvestigation(script.run, { ...owner, scopes: new Set(), expiresAt: 4102444800 }, { tenantId: NORTH, executionId: EXECUTION }))
       .rejects.toMatchObject({ code: 'forbidden' });
     await expect(readInvestigation(script.run, owner, { tenantId: NORTH, executionId: 'x' }))
       .rejects.toMatchObject({ code: 'invalid_request' });
@@ -195,7 +195,7 @@ describe('readInvestigation', () => {
 describe('requestCancellation', () => {
   // transitions: whether the conditional UPDATE matches (a request is recorded now). rereadStatus: the committed status on re-read.
   const execution = (principalRef: string, status: string, transitions = true, rereadStatus = status) => (sql: string) =>
-    (sql.includes('aegis.memberships') ? { rows: [{ role: 'reader' }], rowCount: 1 }
+    (sql.includes('bound_grant') ? { rows: [{ role: 'reader', principal_ref: digestOf(owner) }], rowCount: 1 }
       : sql.includes('SELECT principal_ref, status') ? { rows: [{ principal_ref: principalRef, status }], rowCount: 1 }
         : sql.startsWith('UPDATE aegis.agent_executions SET cancel_requested')
           ? { rows: transitions ? [{ execution_id: EXECUTION }] : [], rowCount: transitions ? 1 : 0 }
@@ -211,7 +211,8 @@ describe('requestCancellation', () => {
   });
 
   it('does not let another principal cancel the execution, and changes nothing', async () => {
-    const script = scriptedRunner(execution(digestOf(owner), 'running'));
+    const owned = execution(digestOf(owner), 'running');
+    const script = scriptedRunner((sql) => (sql.includes('bound_grant') ? { rows: [{ role: 'reader', principal_ref: digestOf(stranger) }], rowCount: 1 } : owned(sql)));
     await expect(requestCancellation(script.run, stranger, { tenantId: NORTH, executionId: EXECUTION, reason: 'user_cancelled' }))
       .rejects.toMatchObject({ code: 'not_found' });
     expect(script.calls.some((c) => c.sql.startsWith('UPDATE'))).toBe(false);

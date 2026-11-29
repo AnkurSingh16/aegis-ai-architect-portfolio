@@ -1,3 +1,4 @@
+import { boundRunner } from '../../auth/authority-session.js';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
@@ -59,7 +60,7 @@ describe('the decision and its message commit together', () => {
   it('a start that fails before commit leaves no message, grant, delegation or stage change', async () => {
     const subject = `rollback-${randomUUID()}`;
     await h.adminPool.query(`INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ('test-issuer', $1, $2, 'reader')`, [subject, SOUTH]);
-    const submitted = await submitInvestigation((t, op) => withMessagingContext(h.pools.gateway, { tenantId: t }, op as never) as never,
+    const submitted = await submitInvestigation((t, purpose, op) => boundRunner(h.pools.gateway, readerPrincipal(subject))(t, purpose as never, op as never) as never,
       readerPrincipal(subject), { tenantId: SOUTH, idempotencyKey: randomUUID(), question: QUESTION });
     await expect(withMessagingContext(h.pools.orchestrator, { tenantId: SOUTH }, (client) => startInvestigationInTx(client, { beforeCommit: async (label) => {
       if (label === 'grant:accepted') throw new Error('injected failure before commit');

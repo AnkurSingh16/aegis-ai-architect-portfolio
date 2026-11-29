@@ -15,12 +15,12 @@ import { Pool } from 'pg';
 
 let h: Harness;
 const principals: Record<string, VerifiedPrincipal> = {
-  reader: { issuer: TEST_ISSUER, subject: 'api-reader', scopes: new Set(['read:cases']) },
-  noscope: { issuer: TEST_ISSUER, subject: 'api-reader', scopes: new Set(['observe:metrics']) },
-  stranger: { issuer: TEST_ISSUER, subject: 'api-stranger', scopes: new Set(['read:cases']) },
-  other: { issuer: TEST_ISSUER, subject: 'api-other', scopes: new Set(['read:cases']) },
+  reader: { issuer: TEST_ISSUER, subject: 'api-reader', scopes: new Set(['read:cases']), expiresAt: 4102444800 },
+  noscope: { issuer: TEST_ISSUER, subject: 'api-reader', scopes: new Set(['observe:metrics']), expiresAt: 4102444800 },
+  stranger: { issuer: TEST_ISSUER, subject: 'api-stranger', scopes: new Set(['read:cases']), expiresAt: 4102444800 },
+  other: { issuer: TEST_ISSUER, subject: 'api-other', scopes: new Set(['read:cases']), expiresAt: 4102444800 },
   // Isolated: reader membership in both tenants is granted by the test that uses it. The NORTH-only reader above is unchanged.
-  dual: { issuer: TEST_ISSUER, subject: 'api-dual', scopes: new Set(['read:cases']) },
+  dual: { issuer: TEST_ISSUER, subject: 'api-dual', scopes: new Set(['read:cases']), expiresAt: 4102444800 },
 };
 const verify = async (authorization: string | undefined): Promise<VerifiedPrincipal> => {
   if (!authorization) throw new AuthorizationError(401);

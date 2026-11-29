@@ -6,5 +6,6 @@ export default defineConfig({
     testTimeout: 15000,
     hookTimeout: 30000,
     fileParallelism: false,
+    setupFiles: ['src/auth/authority-test-setup.ts'],
   },
 });

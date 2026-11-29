@@ -35,9 +35,9 @@ const admin = new Pool({ connectionString: adminUrl, max: 1 });
 const runtime = createDatabasePool(runtimeUrl, 4);
 const ingestion = new Pool({ connectionString: ingestionUrl, max: 1 });
 
-const reader: VerifiedPrincipal = { issuer, subject: readerSubject, scopes: new Set(['read:cases']) };
-const noScope: VerifiedPrincipal = { issuer, subject: readerSubject, scopes: new Set() };
-const stranger: VerifiedPrincipal = { issuer, subject: strangerSubject, scopes: new Set(['read:cases']) };
+const reader: VerifiedPrincipal = { issuer, subject: readerSubject, scopes: new Set(['read:cases']), expiresAt: 4102444800 };
+const noScope: VerifiedPrincipal = { issuer, subject: readerSubject, scopes: new Set(), expiresAt: 4102444800 };
+const stranger: VerifiedPrincipal = { issuer, subject: strangerSubject, scopes: new Set(['read:cases']), expiresAt: 4102444800 };
 
 const verify = async (authorization: string | undefined): Promise<VerifiedPrincipal> => {
   if (authorization === 'Bearer reader') return reader;

@@ -6,6 +6,34 @@ import { executeCaseCommand, parseCaseCommand } from './commands.js';
 import { createDatabasePool, verifyRuntimeRole, withTenantTransaction } from './database.js';
 import { migrateDatabase } from './migrations.js';
 
+// TEST ONLY: a random fixture signing environment and responders for the binding, login and grant queries, so the mocked connection can
+// exercise the signed fixture path. The assertion itself is produced by the real signer.
+import { randomBytes as storageRandomBytes } from 'node:crypto';
+process.env.AEGIS_FIXTURE_AUTHORITY_KEY_ID = 'unit-fixture-1';
+process.env.AEGIS_FIXTURE_AUTHORITY_KEY = storageRandomBytes(32).toString('base64');
+process.env.AEGIS_FIXTURE_AUTHORITY_AUDIENCE = 'aegis-unit-database';
+const STORAGE_BIND = { txid: '9', pid: 77, now: String(Math.floor(Date.now() / 1000)), login: 'aegis_app', current: 'aegis_app', session: 'aegis_app', role: 'operator' };
+function storageAuthorityAware(next: (sql: string) => Promise<{ rows: unknown[] }>) {
+  return async (sql: string) => {
+    if (sql.includes('current_user::text')) return { rows: [STORAGE_BIND] };
+    if (sql.includes('pg_current_xact_id')) return { rows: [STORAGE_BIND] };
+    if (sql.includes("'aegis.assertion'")) return { rows: [] };
+    if (sql.includes('bound_grant')) return { rows: [{ role: 'operator' }] };
+    return next(sql);
+  };
+}
+/** A fake connection for the signed fixture path: the application login, a granted operator, and the scripted answers for everything else. */
+function signedFakePool(scripted: (sql: string) => Promise<{ rows: unknown[] }> = async () => ({ rows: [] })) {
+  const query = vi.fn(storageAuthorityAware(scripted));
+  const install = query.mockImplementation.bind(query);
+  (query as unknown as { mockImplementation: (impl: (sql: string) => Promise<{ rows: unknown[] }>) => unknown }).mockImplementation =
+    (impl) => install(storageAuthorityAware(impl));
+  const release = vi.fn();
+  const client = { query, release } as unknown as PoolClient;
+  return { pool: { connect: vi.fn().mockResolvedValue(client) } as unknown as Pool, query, release };
+}
+
+
 const id = '12345678-1234-4234-8234-123456789abc';
 const north = resolveFixture('north');
 afterEach(() => vi.unstubAllEnvs());
@@ -72,7 +100,7 @@ describe('transaction and failure handling', () => {
     const end = vi.spyOn(Pool.prototype, 'end').mockResolvedValue(undefined);
     try {
       await expect(migrateDatabase('postgres://localhost/aegis_test', 'synthetic-app-password', 'synthetic-ingest-password'))
-        .resolves.toBe(27); // migrations 001–027 pending on a fresh database
+        .resolves.toBe(28); // migrations 001–028 pending on a fresh database
       const ingestionSafetyQuery = queries.find((sql) => sql.includes("FROM pg_roles WHERE rolname = 'aegis_ingest'"));
       expect(ingestionSafetyQuery).toContain("to_regclass('aegis.documents')");
       expect(ingestionSafetyQuery).toContain("to_regclass('aegis.document_chunks')");
@@ -114,14 +142,18 @@ describe('transaction and failure handling', () => {
   });
   it('sets a parameterized transaction-local tenant and releases after commit', async () => {
     const { pool, query, release } = fakePool();
+    query.mockImplementation(async (sql: string) => (sql.includes('current_user') ? { rows: [{ current: 'aegis_fixture' }] } : { rows: [] }));
     expect(await withTenantTransaction(pool, north, async () => 'result')).toBe('result');
-    expect(query.mock.calls).toEqual([['BEGIN'], [expect.stringContaining("'aegis.access_mode', 'fixture'")],
+    expect(query.mock.calls).toEqual([['BEGIN'], [expect.stringContaining('current_user')], [expect.stringContaining("'aegis.access_mode', 'fixture'")],
       ["SELECT set_config('aegis.tenant_id', $1, true)", [north.tenantId]], ['COMMIT']]);
     expect(release).toHaveBeenCalledWith(false);
   });
   it('rolls back on operation failure and destroys a connection when rollback fails', async () => {
     const { pool, query, release } = fakePool();
-    query.mockImplementation(async (sql: string) => { if (sql === 'ROLLBACK') throw new Error('broken'); return { rows: [] }; });
+    query.mockImplementation(async (sql: string) => {
+      if (sql === 'ROLLBACK') throw new Error('broken');
+      return { rows: sql.includes('current_user') ? [{ current: 'aegis_fixture' }] : [] };
+    });
     await expect(withTenantTransaction(pool, north, async () => { throw new Error('operation'); })).rejects.toThrow('operation');
     expect(query).toHaveBeenLastCalledWith('ROLLBACK');
     expect(release).toHaveBeenCalledWith(true);
@@ -147,7 +179,7 @@ describe('transaction and failure handling', () => {
     await expect(verifyRuntimeRole(pool)).resolves.toBeUndefined();
   });
   it('does not disclose raw database errors in repository errors or logs', async () => {
-    const { pool, query, release } = fakePool();
+    const { pool, query, release } = signedFakePool();
     query.mockRejectedValue(new Error('postgres://user:SECRET@localhost/db CUSTOMER-CONTENT'));
     const log = vi.fn();
     await expect(new CaseRepository(pool, north, log).list()).rejects.toMatchObject({ code: 'unavailable' });
@@ -156,14 +188,14 @@ describe('transaction and failure handling', () => {
     expect(release).toHaveBeenCalledWith(true);
   });
   it('returns tenant-neutral not-found errors', async () => {
-    const { pool } = fakePool();
+    const { pool } = signedFakePool();
     const repository = new CaseRepository(pool, north, vi.fn());
     await expect(repository.read(id)).rejects.toMatchObject({ code: 'not_found', message: 'Case not found.' });
     await expect(repository.update(id, 'resolved')).rejects.toMatchObject({ code: 'not_found', message: 'Case not found.' });
   });
   it('dispatches supported commands to the repository', async () => {
     const stored = { id, synthetic_case_id: 'SYNTHETIC-LOGIN-001', status: 'open' };
-    const { pool, query } = fakePool();
+    const { pool, query } = signedFakePool();
     query.mockImplementation(async (sql: string) => ({ rows: /RETURNING|SELECT \*/.test(sql) ? [stored] : [] }));
     const repository = new CaseRepository(pool, north, vi.fn());
     for (const args of [['create', 'SYNTHETIC-LOGIN-001'], ['list'], ['read', id], ['update', id, 'resolved'], ['audit', id]]) {

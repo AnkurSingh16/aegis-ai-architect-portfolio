@@ -118,7 +118,7 @@ describe('migration 020: the application login cannot enable or use a fixture by
 
 describe('migration 020: legitimate tenant operations keep working', () => {
   it('a verified member reads its own tenant case through the authenticated path', async () => {
-    const rows = await withAuthenticatedTransaction(app, { issuer, subject: memberSubject, scopes: new Set(['read:cases']) },
+    const rows = await withAuthenticatedTransaction(app, { issuer, subject: memberSubject, scopes: new Set(['read:cases']), expiresAt: 4102444800 },
       north.tenantId, 'read:cases', async (client) => (await client.query('SELECT id FROM aegis.support_cases')).rows);
     expect(rows.map((row) => row.id)).toContain(northCaseId);
     expect(rows.map((row) => row.id)).not.toContain(southCaseId);

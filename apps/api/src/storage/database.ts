@@ -1,3 +1,4 @@
+import { bindAuthority, boundRole, fixtureSigner, type AuthorityPurpose, type VerifiedIdentity } from '../auth/authority-session.js';
 import { Pool, type PoolClient } from 'pg';
 import { localDatabaseUrl, type DevelopmentFixture } from './config.js';
 
@@ -127,13 +128,22 @@ export async function verifyRuntimeRole(pool: Pool): Promise<void> {
   if (result.rows[0]?.safe !== true) throw new Error('Unsafe application database role or schema.');
 }
 
-/** One connection, one transaction, context automatically expires on commit/rollback. */
+/**
+ * Development fixture persistence through the NOLOGIN aegis_fixture role (migration 020). This path is reachable only when the connection is
+ * already running as aegis_fixture. Its policies are the separate fixture-role policies, which read the fixture settings; that role is an
+ * open F2 item and is not granted to any application login. Refuses every other role, so it cannot be used as an application bypass.
+ */
+export const FIXTURE_ISSUER = 'urn:aegis:fixture';
+export const FIXTURE_SUBJECT = 'synthetic-fixture|cli-operator';
+
 export async function withTenantTransaction<T>(pool: Pool, fixture: DevelopmentFixture,
   operation: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
   let broken = false;
   try {
     await client.query('BEGIN');
+    const role = (await client.query<{ current: string }>('SELECT current_user::text AS current')).rows[0]?.current;
+    if (role !== 'aegis_fixture') throw new Error('Fixture transaction requires the fixture role.');
     await client.query("SELECT set_config('aegis.access_mode', 'fixture', true), set_config('aegis.principal_issuer', '', true), set_config('aegis.principal_subject', '', true)");
     await client.query("SELECT set_config('aegis.tenant_id', $1, true)", [fixture.tenantId]);
     const result = await operation(client);
@@ -143,4 +153,40 @@ export async function withTenantTransaction<T>(pool: Pool, fixture: DevelopmentF
     try { await client.query('ROLLBACK'); } catch { broken = true; }
     throw error;
   } finally { client.release(broken); }
+}
+
+/**
+ * Development fixture persistence through the application login with SIGNED authority (B1.4). The fixture signer is a separate
+ * development key that the database restricts to the reserved synthetic identity, the synthetic tenant, the aegis_app login and the
+ * case purposes (migration 028). Missing signing configuration, a missing membership or a refused assertion fails closed.
+ */
+export async function withSignedFixtureTransaction<T>(pool: Pool, fixture: DevelopmentFixture, purpose: AuthorityPurpose,
+  operation: (client: PoolClient) => Promise<T>): Promise<T> {
+  const signer = fixtureSigner();
+  const client = await pool.connect();
+  let broken = false;
+  try {
+    await client.query('BEGIN');
+    const login = (await client.query<{ current: string; session: string }>(
+      'SELECT current_user::text AS current, session_user::text AS session')).rows[0];
+    if (login?.current !== 'aegis_app' || login.session !== 'aegis_app') throw new Error('Signed fixture transaction requires the application role.');
+    await bindAuthority(client, { identity: fixtureIdentity(), tenantId: fixture.tenantId, purpose, signer });
+    if ((await boundRole(client, purpose)) === undefined) throw new Error('Fixture authority is not granted.');
+    const result = await operation(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch { broken = true; }
+    throw error;
+  } finally { client.release(broken); }
+}
+
+/** The reserved synthetic fixture identity. Its validity is the short fixture window, and the database also bounds every assertion. */
+function fixtureIdentity(): VerifiedIdentity {
+  return {
+    issuer: FIXTURE_ISSUER,
+    subject: FIXTURE_SUBJECT,
+    scopes: new Set(['read:cases', 'write:cases']),
+    expiresAt: Math.floor(Date.now() / 1000) + 300,
+  };
 }
