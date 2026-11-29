@@ -151,8 +151,7 @@ export async function requestCancellation(run: AuthorityRunner, principal: Princ
     if (!owned || owned.principal_ref !== digest) throw new GatewayError('not_found');
     if (['succeeded', 'failed', 'cancelled'].includes(owned.status)) return { accepted: false, state: 'terminal' as const };
     const transitioned = await client.query<{ execution_id: string }>(
-      `UPDATE aegis.agent_executions SET cancel_requested = true, cancel_reason = COALESCE(cancel_reason, $3),
-          version = version + 1, updated_at = clock_timestamp()
+      `UPDATE aegis.agent_executions SET cancel_requested = true, cancel_reason = COALESCE(cancel_reason, $3)
         WHERE execution_id = $1 AND tenant_id = $2 AND principal_ref = $4 AND NOT cancel_requested
           AND status NOT IN ('succeeded', 'failed', 'cancelled')
         RETURNING execution_id`,
