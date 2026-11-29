@@ -8,9 +8,8 @@ import { resolveFixture } from '../storage/config.js';
 import { AuthorizationError, type VerifiedPrincipal } from '../auth/token.js';
 import { syntheticDocuments } from '../documents/catalog.js';
 import { ingestSyntheticCatalog } from '../documents/ingestion.js';
-import { storeChunkEmbeddings } from '../retrieval/vector-retrieval.js';
 import { EMBEDDING_DIMENSIONS } from '../retrieval/ollama-embeddings.js';
-import type { TenantQueryable } from '../security/tool-approval-store.js';
+import { provisionEmbeddingOperator, storeEmbeddingsAsOperator } from '../retrieval/embedding-test-authority.js';
 import { registerProtectedAnswerRoutes } from './answer-routes.js';
 import { GenerationError } from './ollama-generator.js';
 
@@ -66,24 +65,18 @@ let failingApp: FastifyInstance;
 beforeAll(async () => {
   await migrateDatabase(adminUrl, runtimePassword, ingestionPassword);
   await admin.query('INSERT INTO aegis.memberships (issuer,subject,tenant_id,role) VALUES ($1,$2,$3,$4)', [issuer, readerSubject, north.tenantId, 'reader']);
+  // A dedicated synthetic embedder (operator membership only). The answer-route reader keeps its restricted reader identity and gets no
+  // embedding authority. Embeddings are stored through the production operation under a signed embedding_write assertion on the runtime login.
+  const embedder: VerifiedPrincipal = { issuer, subject: `${prefix}|embedder`, scopes: new Set(['read:cases', 'write:cases']), expiresAt: 4102444800 };
+  await provisionEmbeddingOperator(admin, embedder, north.tenantId);
   await ingestSyntheticCatalog(ingestion);
+  // The exact corpus of this test: the four synthetic sources named in SOURCE_INDEX. Other suites' synthetic documents cannot enter it.
   const chunks = (await admin.query<{ id: string; source_identity: string }>(
-    'SELECT id, source_identity FROM aegis.document_chunks WHERE tenant_id = $1 AND document_version = 1', [north.tenantId])).rows;
+    'SELECT id, source_identity FROM aegis.document_chunks WHERE tenant_id = $1 AND document_version = 1 AND source_identity = ANY($2::text[])',
+    [north.tenantId, Object.keys(SOURCE_INDEX)])).rows;
+  expect(chunks.length).toBeGreaterThan(0);
   const rows = chunks.map((chunk) => ({ chunkId: chunk.id, vector: vectorAt(SOURCE_INDEX[chunk.source_identity]!) }));
-  const stored = await admin.connect().then(async (client) => {
-    try {
-      await client.query('BEGIN');
-      await client.query("SELECT set_config('aegis.tenant_id', $1, true)", [north.tenantId]);
-      const count = await storeChunkEmbeddings(client as unknown as TenantQueryable, north.tenantId, rows);
-      await client.query('COMMIT');
-      return count;
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    } finally {
-      client.release();
-    }
-  });
+  const stored = await storeEmbeddingsAsOperator(runtime, embedder, north.tenantId, rows);
   expect(stored).toBe(chunks.length);
 
   app = Fastify();

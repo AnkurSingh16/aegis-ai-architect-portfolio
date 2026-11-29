@@ -412,13 +412,20 @@ describe('least privilege: fixture and write-only authority reach only their int
     });
   });
 
-  it('a write-only assertion writes and reads back its own case, and reads no document, chunk or review', async () => {
+  it('a write-only assertion writes and reads back its own case, reads no document or chunk, and sees only its own reviews', async () => {
     const writeOnly = identity(operator, ['write:cases']);
     const id = await withBoundTransaction(app, writeOnly, north.tenantId, 'case_write', async (client) => {
       const inserted = (await client.query<{ id: string }>(`INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, 'SYNTHETIC-LOGIN-001')
         RETURNING id`, [north.tenantId])).rows[0].id;
       expect((await client.query('SELECT id FROM aegis.document_chunks')).rowCount).toBe(0);
-      expect((await client.query('SELECT review_id FROM aegis.case_reviews')).rowCount).toBe(0);
+      // Migration 031 (review_own_read): the write-scoped operator sees only the reviews it authored. The expected count is the administrator's
+      // count of that operator's reviews in this tenant, so other operators' reviews are proven excluded.
+      const visible = (await client.query<{ actor_subject: string }>('SELECT actor_subject FROM aegis.case_reviews')).rows;
+      const owned = (await admin.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM aegis.case_reviews WHERE tenant_id=$1 AND actor_issuer=$2 AND actor_subject=$3',
+        [north.tenantId, issuer, operator])).rows[0].n;
+      expect(visible.every((row) => row.actor_subject === operator)).toBe(true);
+      expect(visible.length).toBe(owned);
       return inserted;
     });
     expect(id).toMatch(/^[0-9a-f-]{36}$/);
@@ -484,6 +491,52 @@ describe('embedding authority: one narrow operation, the same conflict semantics
       expect(await probe(client, 'SELECT aegis_authority.store_chunk_embedding($1::uuid, $2::uuid, $3, $4, $5)',
         [northChunk, north.tenantId, 'nomic-embed-text', 'not-a-digest', vector])).toBe('23514');
     });
+  });
+
+  it('a missing assertion, a wrong purpose (case_read) and a fixture-signed embedding_write are each refused, and the stored state is unchanged', async () => {
+    const before = await count(northChunk);
+    const store = 'SELECT aegis_authority.store_chunk_embedding($1::uuid, $2::uuid, $3, $4, $5)';
+    const values = [northChunk, north.tenantId, 'nomic-embed-text', 'c'.repeat(64), vector];
+    // No aegis.assertion setting at all: the verified grant is empty, so the gate refuses.
+    const bare = await app.connect();
+    try {
+      await bare.query('BEGIN');
+      expect(await probe(bare, store, values)).toBe('42501');
+    } finally { await bare.query('ROLLBACK').catch(() => undefined); bare.release(); }
+    // A verified case_read assertion does not carry the embedding_write purpose.
+    await withBoundTransaction(app, identity(operator), north.tenantId, 'case_read', async (client) => {
+      expect(await probe(client, store, values)).toBe('42501');
+    });
+    // A fixture-signed embedding_write assertion: fixture keys are restricted to case purposes, so the database refuses it.
+    const fixture = await app.connect();
+    try {
+      await fixture.query('BEGIN');
+      const token = await assertionForTest(fixture, { identity: identity(operator), tenantId: north.tenantId, purpose: 'embedding_write', signer: fixtureSigner() });
+      await fixture.query("SELECT set_config('aegis.assertion', $1, true)", [token]);
+      expect(await probe(fixture, store, values)).toBe('42501');
+    } finally { await fixture.query('ROLLBACK').catch(() => undefined); fixture.release(); }
+    expect(await count(northChunk)).toBe(before);
+  });
+
+  it('an invalid vector dimensionality is refused by the database, and nothing is stored', async () => {
+    const before = await count(northChunk);
+    const shortVector = `[${Array.from({ length: 767 }, () => 0.5).join(',')}]`;
+    await withBoundTransaction(app, identity(operator), north.tenantId, 'embedding_write', async (client) => {
+      const state = await probe(client, 'SELECT aegis_authority.store_chunk_embedding($1::uuid, $2::uuid, $3, $4, $5)',
+        [northChunk, north.tenantId, 'nomic-embed-text', 'c'.repeat(64), shortVector]);
+      expect(state).toMatch(/^(22000|23514)$/);
+    });
+    expect(await count(northChunk)).toBe(before);
+  });
+
+  it('effective privileges: the application login may execute only the store operation, cannot execute the helper gate, and has no direct INSERT', async () => {
+    const row = (await admin.query<{ store: boolean; gate: boolean; public_store: boolean; table_insert: boolean; column_insert: boolean }>(
+      `SELECT has_function_privilege('aegis_app', 'aegis_authority.store_chunk_embedding(uuid,uuid,text,text,text)', 'EXECUTE') AS store,
+              has_function_privilege('aegis_app', 'aegis_authority.embeddable_chunk(uuid,uuid)', 'EXECUTE') AS gate,
+              has_function_privilege('public', 'aegis_authority.store_chunk_embedding(uuid,uuid,text,text,text)', 'EXECUTE') AS public_store,
+              has_table_privilege('aegis_app', 'aegis.chunk_embeddings', 'INSERT') AS table_insert,
+              has_any_column_privilege('aegis_app', 'aegis.chunk_embeddings', 'INSERT') AS column_insert`)).rows[0];
+    expect(row).toEqual({ store: true, gate: false, public_store: false, table_insert: false, column_insert: false });
   });
 });
 

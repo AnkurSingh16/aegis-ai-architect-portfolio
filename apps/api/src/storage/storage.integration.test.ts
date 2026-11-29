@@ -181,6 +181,27 @@ describe('real PostgreSQL persistence and role boundary', () => {
     }
   });
 
+  it('accepts the least-privilege runtime role and refuses each elevated embedding privilege, restoring the state afterwards', async () => {
+    // Migrations 031 and 032: the runtime role has no direct embedding write, no helper gate execution and no PUBLIC operation grant.
+    const elevations = [
+      ['GRANT INSERT (embedding) ON aegis.chunk_embeddings TO aegis_app', 'REVOKE INSERT (embedding) ON aegis.chunk_embeddings FROM aegis_app'],
+      ['GRANT EXECUTE ON FUNCTION aegis_authority.embeddable_chunk(uuid, uuid) TO aegis_app',
+        'REVOKE EXECUTE ON FUNCTION aegis_authority.embeddable_chunk(uuid, uuid) FROM aegis_app'],
+      ['GRANT EXECUTE ON FUNCTION aegis_authority.store_chunk_embedding(uuid, uuid, text, text, text) TO PUBLIC',
+        'REVOKE EXECUTE ON FUNCTION aegis_authority.store_chunk_embedding(uuid, uuid, text, text, text) FROM PUBLIC'],
+    ] as const;
+    await expect(verifyRuntimeRole(pool)).resolves.toBeUndefined();
+    for (const [grant, revoke] of elevations) {
+      try {
+        await admin.query(grant);
+        await expect(verifyRuntimeRole(pool)).rejects.toThrow('Unsafe application database role or schema.');
+      } finally {
+        await admin.query(revoke);
+      }
+      await expect(verifyRuntimeRole(pool)).resolves.toBeUndefined();
+    }
+  });
+
   it('rejects runtime-role membership whether aegis_app inherits a role or other roles inherit aegis_app', async () => {
     const probeRole = `aegis_m4_role_probe_${randomUUID().replaceAll('-', '')}`;
     await admin.query(`CREATE ROLE ${probeRole} NOLOGIN`);

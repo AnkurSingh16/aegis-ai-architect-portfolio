@@ -7,11 +7,10 @@ import { migrateDatabase } from '../storage/migrations.js';
 import { resolveFixture } from '../storage/config.js';
 import { withAuthenticatedTransaction } from '../auth/transaction.js';
 import type { VerifiedPrincipal } from '../auth/token.js';
-import type { TenantQueryable } from '../security/tool-approval-store.js';
 import { syntheticDocuments } from '../documents/catalog.js';
 import { ingestSyntheticCatalog } from '../documents/ingestion.js';
 import { embedTexts } from '../retrieval/ollama-embeddings.js';
-import { storeChunkEmbeddings } from '../retrieval/vector-retrieval.js';
+import { storeEmbeddingsAsOperator } from '../retrieval/embedding-test-authority.js';
 import { answerWithSelfCorrection, type Evidence } from './self-correcting-answer.js';
 import { vectorEvidenceRetriever, type ClientRunner } from './document-evidence.js';
 import { abstentionCases, type LabelledCase } from './abstention-cases.js';
@@ -51,15 +50,14 @@ beforeAll(async () => {
   await admin.query('INSERT INTO aegis.memberships (issuer,subject,tenant_id,role) VALUES ($1,$2,$3,$4)', [issuer, subject, north.tenantId, 'operator']);
   await ingestSyntheticCatalog(ingestion);
   const chunks = (await admin.query<{ id: string; content: string }>(
-    'SELECT id, content FROM aegis.document_chunks WHERE tenant_id = $1 AND document_version = 1 ORDER BY source_identity, position', [north.tenantId])).rows;
+    'SELECT id, content FROM aegis.document_chunks WHERE tenant_id = $1 AND document_version = 1 AND source_identity LIKE \'SYNTHETIC-NORTH-%\' ORDER BY source_identity, position', [north.tenantId])).rows;
   const rows: { chunkId: string; vector: number[] }[] = [];
   for (let start = 0; start < chunks.length; start += 8) {
     const batch = chunks.slice(start, start + 8);
     const vectors = await embedTexts(batch.map((chunk) => chunk.content), 'search_document');
     batch.forEach((chunk, index) => rows.push({ chunkId: chunk.id, vector: vectors[index]! }));
   }
-  const stored = await withAuthenticatedTransaction(runtime, principal, north.tenantId, 'write:cases',
-    (client) => storeChunkEmbeddings(client as unknown as TenantQueryable, north.tenantId, rows));
+  const stored = await storeEmbeddingsAsOperator(runtime, principal, north.tenantId, rows);
   expect(stored).toBe(chunks.length);
 }, 120000);
 

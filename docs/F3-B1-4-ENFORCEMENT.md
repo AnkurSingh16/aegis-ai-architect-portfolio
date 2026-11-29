@@ -116,6 +116,12 @@ The list above is derived from migration source. The effective catalogue from CI
   additionally accounts for owner privileges, PUBLIC execution and default ACLs. No effective-privilege claim beyond the recorded catalogue is made.
 - Runtime-confirmed exposure (B2, B3 before and after) is recorded in `security/f3-baseline.integration.test.ts` and CI. Static source findings
   are labelled as such in the inventory.
+- Correction (decoder provenance): migration 027 does revoke PUBLIC execution on `aegis_authority.decode_fields(bytea)` (`REVOKE ALL ... FROM PUBLIC`,
+  line 201). An earlier report stated that 027 left it executable; that statement is wrong. Migration 031 repeats the revocation as defence in
+  depth and grants EXECUTE to the owner only. The C19 comment in migration 031 incorrectly describes 027 as not revoking it. That comment cannot be
+  corrected in place because the runner refuses a modified applied migration (checksum), so this document is the authoritative correction.
+- Migration 032 (least privilege) revokes the application login's EXECUTE on `aegis_authority.embeddable_chunk(uuid, uuid)`. The production
+  embedding path calls only `store_chunk_embedding`, which runs as the owner and calls the gate internally.
 
 ## 10. Design-only or not yet qualified
 

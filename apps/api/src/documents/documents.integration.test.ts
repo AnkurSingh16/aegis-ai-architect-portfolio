@@ -318,11 +318,14 @@ let northChunks: { id: string; source: string }[] = [];
 let southChunks: { id: string; source: string }[] = [];
 
 beforeAll(async () => {
-  const load = async (tenantId: string) => (await admin.query<{ id: string; source_identity: string }>(
-    'SELECT id, source_identity FROM aegis.document_chunks WHERE tenant_id=$1 AND document_version=1 ORDER BY source_identity, position', [tenantId])).rows
+  // The corpus is the source-controlled catalogue only. Other suites seed their own synthetic documents into the same tenants (for example
+  // SYNTHETIC-CORR-* in the authority-corrections suite), so an unrestricted selection by tenant and version contaminated the ranking.
+  const load = async (tenantId: string, prefix: string) => (await admin.query<{ id: string; source_identity: string }>(
+    `SELECT id, source_identity FROM aegis.document_chunks WHERE tenant_id=$1 AND document_version=1 AND source_identity LIKE $2
+      ORDER BY source_identity, position`, [tenantId, `${prefix}%`])).rows
     .map((row) => ({ id: row.id, source: row.source_identity }));
-  northChunks = await load(north.tenantId);
-  southChunks = await load(south.tenantId);
+  northChunks = await load(north.tenantId, 'SYNTHETIC-NORTH-');
+  southChunks = await load(south.tenantId, 'SYNTHETIC-SOUTH-');
   if (northChunks.length < 2 || southChunks.length < 1) throw new Error('synthetic corpus is not seeded; run the documents suite first');
   await admin.query('DELETE FROM aegis.chunk_embeddings WHERE tenant_id = ANY($1::uuid[])', [[north.tenantId, south.tenantId]]);
   await admin.query("INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ($1,$2,$3,'operator'),($1,$2,$4,'operator')", [vectorIssuer, vectorSubject, north.tenantId, south.tenantId]);
@@ -341,17 +344,38 @@ describe('vector retrieval with row-level tenant isolation', () => {
     [northChunks[0].id, north.tenantId, EMBEDDING_MODEL_DIGEST, `[${axis(0).join(',')}]`, northChunks[1].id, `[${axis(1).join(',')}]`,
       southChunks[0].id, south.tenantId]);
     const hits = await runTenant(north.tenantId, (client) => retrieveByVector(client, north.tenantId, axis(0), 5));
+    // Expected corpus membership: exactly the two North chunks embedded above. The South chunk is excluded by tenant.
+    expect(hits.map((hit) => hit.chunkId)).toEqual([northChunks[0].id, northChunks[1].id]);
     expect(hits[0]).toMatchObject({ chunkId: northChunks[0].id, sourceIdentity: northChunks[0].source });
+    expect(hits[0].similarity).toBeCloseTo(1, 6);
+    expect(hits[1]).toMatchObject({ chunkId: northChunks[1].id, sourceIdentity: northChunks[1].source });
+    expect(hits[1].similarity).toBeCloseTo(0, 6);
     expect(hits.every((hit) => hit.sourceIdentity.startsWith('SYNTHETIC-NORTH-'))).toBe(true);
     expect(hits.map((hit) => hit.chunkId)).not.toContain(southChunks[0].id);
   });
 
-  it('embedding authority for the vector subject: the grant is operator and the chunk check is true (each step asserted separately)', async () => {
-    await withBoundTransaction(runtime, vectorIdentity, north.tenantId, 'embedding_write', async (client) => {
-      expect(await boundRole(client, 'embedding_write')).toBe('operator');
-      expect((await client.query<{ ok: boolean }>('SELECT aegis_authority.embeddable_chunk($1, $2) AS ok', [northChunks[2].id, north.tenantId])).rows[0].ok)
-        .toBe(true);
+  it('embedding authority for the vector subject: the grant is operator and the gate reports the stored tenant of the chunk (structured probe)', async () => {
+    const probe = await withBoundTransaction(runtime, vectorIdentity, north.tenantId, 'embedding_write', async (client) => {
+      const grant = (await client.query<{ tenant_id: string; role: string }>(
+        'SELECT g.tenant_id, g.role FROM aegis_authority.bound_grant($1) g', ['embedding_write'])).rows;
+      return { role: await boundRole(client, 'embedding_write'), grantTenants: grant.map((row) => row.tenant_id), grantRoles: grant.map((row) => row.role) };
     });
+    // The owner-visible stored tenant and document version of the probed chunk, read by the administrator (independent of the application login).
+    const stored = (await admin.query<{ tenant_id: string; document_version: number; source_identity: string }>(
+      'SELECT tenant_id, document_version, source_identity FROM aegis.document_chunks WHERE id = $1', [northChunks[2].id])).rows[0];
+    // Owner visibility: the gate runs as aegis_authority_owner, so the owner must see the chunk. Checked with a role switch on the administrator.
+    const ownerVisible = await admin.connect().then(async (client) => {
+      try {
+        await client.query('BEGIN');
+        await client.query('SET LOCAL ROLE aegis_authority_owner');
+        const seen = (await client.query<{ n: number }>('SELECT count(*)::int AS n FROM aegis.document_chunks WHERE id = $1', [northChunks[2].id])).rows[0].n;
+        await client.query('ROLLBACK');
+        return seen;
+      } finally { client.release(); }
+    });
+    expect({ ...probe, chunkTenant: stored.tenant_id, chunkVersion: stored.document_version, chunkSource: stored.source_identity, ownerVisibleRows: ownerVisible })
+      .toEqual({ role: 'operator', grantTenants: [north.tenantId], grantRoles: ['operator'], chunkTenant: north.tenantId,
+        chunkVersion: 1, chunkSource: northChunks[2].source, ownerVisibleRows: 1 });
   });
 
   it('refuses to store an embedding for a chunk that belongs to another tenant', async () => {

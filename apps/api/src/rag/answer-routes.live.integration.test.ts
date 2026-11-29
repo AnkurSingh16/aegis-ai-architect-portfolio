@@ -10,9 +10,7 @@ import { AuthorizationError, type VerifiedPrincipal } from '../auth/token.js';
 import { syntheticDocuments } from '../documents/catalog.js';
 import { ingestSyntheticCatalog } from '../documents/ingestion.js';
 import { embedTexts } from '../retrieval/ollama-embeddings.js';
-import { storeChunkEmbeddings } from '../retrieval/vector-retrieval.js';
-import { withAuthenticatedTransaction } from '../auth/transaction.js';
-import type { TenantQueryable } from '../security/tool-approval-store.js';
+import { storeEmbeddingsAsOperator } from '../retrieval/embedding-test-authority.js';
 import { registerProtectedAnswerRoutes } from './answer-routes.js';
 
 // Gated live smoke test (AEGIS_LIVE_OLLAMA=1). It uses the real local embedding and chat services through the real route,
@@ -52,7 +50,7 @@ beforeAll(async () => {
   await admin.query('INSERT INTO aegis.memberships (issuer,subject,tenant_id,role) VALUES ($1,$2,$3,$4)', [issuer, operatorSubject, north.tenantId, 'operator']);
   await ingestSyntheticCatalog(ingestion);
   const chunks = (await admin.query<{ id: string; content: string }>(
-    'SELECT id, content FROM aegis.document_chunks WHERE tenant_id = $1 AND document_version = 1 ORDER BY source_identity, position', [north.tenantId])).rows;
+    'SELECT id, content FROM aegis.document_chunks WHERE tenant_id = $1 AND document_version = 1 AND source_identity LIKE \'SYNTHETIC-NORTH-%\' ORDER BY source_identity, position', [north.tenantId])).rows;
   const rows: { chunkId: string; vector: number[] }[] = [];
   for (let start = 0; start < chunks.length; start += 8) {
     const batch = chunks.slice(start, start + 8);
@@ -60,8 +58,7 @@ beforeAll(async () => {
     batch.forEach((chunk, index) => rows.push({ chunkId: chunk.id, vector: vectors[index]! }));
   }
   // Storing embeddings needs the write scope and the operator role, as in the floor evaluation.
-  const stored = await withAuthenticatedTransaction(runtime, operator, north.tenantId, 'write:cases',
-    (client) => storeChunkEmbeddings(client as unknown as TenantQueryable, north.tenantId, rows));
+  const stored = await storeEmbeddingsAsOperator(runtime, operator, north.tenantId, rows);
   expect(stored).toBe(chunks.length);
   app = Fastify();
   // No injected functions: the route uses the local embedding service and the local chat model, as in production.

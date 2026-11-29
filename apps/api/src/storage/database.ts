@@ -72,7 +72,16 @@ export async function verifyRuntimeRole(pool: Pool): Promise<void> {
       AND has_table_privilege(current_user, 'aegis.tool_approvals', 'SELECT')
       AND has_table_privilege(current_user, 'aegis.chunk_embeddings', 'SELECT')
       AND NOT has_table_privilege(current_user, 'aegis.chunk_embeddings', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-      AND has_column_privilege(current_user, 'aegis.chunk_embeddings', 'embedding', 'INSERT')
+      -- Migration 031 removed direct embedding writes. The only write path is the store_chunk_embedding definer operation below.
+      AND NOT has_any_column_privilege(current_user, 'aegis.chunk_embeddings', 'INSERT,UPDATE,REFERENCES')
+      AND has_function_privilege(current_user, 'aegis_authority.store_chunk_embedding(uuid,uuid,text,text,text)', 'EXECUTE')
+      AND NOT has_function_privilege(current_user, 'aegis_authority.embeddable_chunk(uuid,uuid)', 'EXECUTE')
+      AND NOT pg_has_role(current_user, 'aegis_authority_owner', 'MEMBER')
+      AND (SELECT p.proowner = 'aegis_authority_owner'::regrole AND p.prosecdef AND p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp']
+        FROM pg_proc p WHERE p.oid = 'aegis_authority.store_chunk_embedding(uuid,uuid,text,text,text)'::regprocedure)
+      AND NOT EXISTS (SELECT 1 FROM pg_proc p, LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) x
+        WHERE p.oid = 'aegis_authority.store_chunk_embedding(uuid,uuid,text,text,text)'::regprocedure
+          AND x.grantee = 0 AND x.privilege_type = 'EXECUTE')
       AND NOT has_any_column_privilege(current_user, 'aegis.chunk_embeddings', 'UPDATE,REFERENCES')
       AND has_table_privilege(current_user, 'aegis.workflow_executions', 'SELECT')
       AND NOT has_table_privilege(current_user, 'aegis.workflow_executions', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')

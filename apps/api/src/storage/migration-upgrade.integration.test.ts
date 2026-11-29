@@ -60,6 +60,7 @@ const baselines = [
   ['027', '027_cryptographic_authority_foundation.sql'],
   ['028', '028_verified_authority_enforcement.sql'],
   ['029', '029_verified_authority_corrections.sql'],
+  ['030', '030_verified_authority_gateway_events.sql'],
 ] as const;
 
 describe.each(baselines)('explicit upgrade from migration %s to the head', (_label, file) => {
@@ -76,18 +77,23 @@ describe.each(baselines)('explicit upgrade from migration %s to the head', (_lab
          max_steps, grant_ttl_seconds, max_attempts) VALUES ($1, $2, $3, $4, 'orchestrator', 2, 3, 12, 300, 10) RETURNING execution_id`,
       [NORTH, `upgrade-${randomUUID()}`, historicalRef, ['case:read', 'document:read']]);
     const executionId = execution.rows[0].execution_id;
+    // A synthetic support case created before the upgrade must survive it unchanged.
+    const caseId = (await db.pool.query<{ id: string }>(
+      `INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, 'SYNTHETIC-UPGRADE-001') RETURNING id`, [NORTH])).rows[0].id;
 
     const head = await migrateDatabase(db.url, appPassword, ingestPassword);
     expect(head).toBeGreaterThan(0);
 
     // Existing data survives the upgrade unchanged.
+    expect((await db.pool.query('SELECT synthetic_case_id FROM aegis.support_cases WHERE id = $1', [caseId])).rows)
+      .toEqual([{ synthetic_case_id: 'SYNTHETIC-UPGRADE-001' }]);
     expect((await db.pool.query('SELECT subject, role FROM aegis.memberships WHERE issuer = $1', [ISSUER])).rows)
       .toEqual([{ subject: SUBJECT, role: 'reader' }]);
     expect((await db.pool.query('SELECT principal_ref FROM aegis.agent_executions WHERE execution_id = $1', [executionId])).rows)
       .toEqual([{ principal_ref: historicalRef }]);
     expect((await db.pool.query<{ latest: string }>(
       'SELECT version AS latest FROM aegis_migrations.versions ORDER BY version DESC LIMIT 1')).rows[0].latest)
-      .toBe('031_verified_authority_remediation.sql');
+      .toBe('032_verified_authority_least_privilege.sql');
     // Missing-key fail closed: a freshly upgraded database has no authority key rows and no trusted configuration.
     expect((await db.pool.query('SELECT count(*)::int AS n FROM aegis_authority.keys')).rows[0].n).toBe(0);
     expect((await db.pool.query('SELECT count(*)::int AS n FROM aegis_authority.config')).rows[0].n).toBe(0);
@@ -106,6 +112,9 @@ describe('effective privileges at the head (role, function and PUBLIC checks, fr
       SELECT 'gateway_insert_events' AS check_name, has_table_privilege('aegis_gateway', 'aegis.agent_execution_events', 'INSERT') AS allowed
       UNION ALL SELECT 'gateway_select_memberships', has_table_privilege('aegis_gateway', 'aegis.memberships', 'SELECT')
       UNION ALL SELECT 'app_insert_chunk_embeddings', has_table_privilege('aegis_app', 'aegis.chunk_embeddings', 'INSERT')
+      UNION ALL SELECT 'app_insert_embedding_column', has_any_column_privilege('aegis_app', 'aegis.chunk_embeddings', 'INSERT')
+      UNION ALL SELECT 'app_execute_embeddable_chunk', has_function_privilege('aegis_app', 'aegis_authority.embeddable_chunk(uuid,uuid)', 'EXECUTE')
+      UNION ALL SELECT 'app_execute_store_chunk_embedding', has_function_privilege('aegis_app', 'aegis_authority.store_chunk_embedding(uuid,uuid,text,text,text)', 'EXECUTE')
       UNION ALL SELECT 'app_read_keys', has_table_privilege('aegis_app', 'aegis_authority.keys', 'SELECT')
       UNION ALL SELECT 'gateway_read_keys', has_table_privilege('aegis_gateway', 'aegis_authority.keys', 'SELECT')
       UNION ALL SELECT 'app_read_config', has_table_privilege('aegis_app', 'aegis_authority.config', 'SELECT')
@@ -119,6 +128,7 @@ describe('effective privileges at the head (role, function and PUBLIC checks, fr
       gateway_insert_events: false, gateway_select_memberships: false, app_insert_chunk_embeddings: false, app_read_keys: false,
       gateway_read_keys: false, app_read_config: false, app_member_of_fixture: false, gateway_member_of_fixture: false,
       owner_can_login: false, owner_superuser: false, owner_bypassrls: false,
+      app_insert_embedding_column: false, app_execute_embeddable_chunk: false, app_execute_store_chunk_embedding: true,
     });
     const publicExec = await db.pool.query<{ signature: string }>(`
       SELECT p.oid::regprocedure::text AS signature FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
