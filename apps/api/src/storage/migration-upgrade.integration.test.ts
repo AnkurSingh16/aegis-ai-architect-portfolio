@@ -4,12 +4,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import { migrateDatabase, migrationsDirectory } from './migrations.js';
+import { createDatabasePool, verifyRuntimeRole } from './database.js';
 import { principalDigest } from '../investigation/gateway.js';
+import { withBoundTransaction, type VerifiedIdentity } from '../auth/authority-session.js';
+import { provisionAuthorityKeys } from '../auth/authority-test-provisioning.js';
 
-// Explicit upgrade evidence (not a count assertion). Each case creates a disposable database, migrates it to a named baseline, seeds
-// pre-existing data, upgrades to the head migration set, and checks the data and the effective privileges afterwards. Synthetic data only.
+// Explicit upgrade evidence. Each case creates a disposable database, migrates it to a named baseline, seeds a case and its audit record
+// through the path that was supported at that baseline, upgrades to the head, and then checks the preserved data, the runtime-role
+// verification, the refusal before authority keys exist, authenticated access after provisioning, and the effective privileges.
+// Synthetic data only. Every administrative operation here runs in a disposable database created by this file.
 
 const adminUrl = process.env.TEST_DATABASE_ADMIN_URL;
 if (!adminUrl) throw new Error('Set TEST_DATABASE_ADMIN_URL for real PostgreSQL tests.');
@@ -21,12 +26,34 @@ const workDirs: string[] = [];
 const pools: Pool[] = [];
 const NORTH = '10000000-0000-4000-8000-000000000001';
 const ISSUER = 'https://upgrade.synthetic.example/';
-const SUBJECT = 'upgrade|reader-1';
+const READER: VerifiedIdentity = { issuer: ISSUER, subject: 'upgrade|reader-1', scopes: new Set(['read:cases']), expiresAt: 4102444800 };
+const OPERATOR: VerifiedIdentity = { issuer: ISSUER, subject: 'upgrade|operator-1', scopes: new Set(['read:cases', 'write:cases']), expiresAt: 4102444800 };
+const CASE_IDENTIFIER = 'SYNTHETIC-LOGIN-001';
+
+// Authority provisioning writes key material into the process environment. Snapshot the authority variables and restore them afterwards,
+// so the other suites in this worker keep the keys of their own disposable database.
+const savedAuthorityEnvironment = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('AEGIS_AUTHORITY')
+  || name.startsWith('AEGIS_FIXTURE_AUTHORITY')));
+
+function restoreAuthorityEnvironment(): void {
+  for (const name of Object.keys(process.env)) {
+    if (name.startsWith('AEGIS_AUTHORITY') || name.startsWith('AEGIS_FIXTURE_AUTHORITY')) delete process.env[name];
+  }
+  Object.assign(process.env, savedAuthorityEnvironment);
+}
 
 function urlFor(database: string): string {
   const url = new URL(adminUrl!);
   url.pathname = `/${database}`;
   return url.toString();
+}
+
+/** The runtime application login (aegis_app) on the same disposable database. */
+function appUrlFor(url: string): string {
+  const parsed = new URL(url);
+  parsed.username = 'aegis_app';
+  parsed.password = appPassword;
+  return parsed.toString();
 }
 
 async function freshDatabase(): Promise<{ url: string; pool: Pool }> {
@@ -49,11 +76,69 @@ async function directoryUpTo(lastFile: string): Promise<URL> {
   return pathToFileURL(`${dir}/`);
 }
 
+async function caseRow(pool: Pool, caseId: string) {
+  return (await pool.query<{ tenant_id: string; synthetic_case_id: string; status: string }>(
+    'SELECT tenant_id, synthetic_case_id, status FROM aegis.support_cases WHERE id = $1', [caseId])).rows;
+}
+
+async function auditActions(pool: Pool, caseId: string): Promise<string[]> {
+  return (await pool.query<{ action: string }>('SELECT action FROM aegis.audit_events WHERE case_id = $1 ORDER BY action', [caseId]))
+    .rows.map((row) => row.action);
+}
+
+/** Effective privileges of the application login at the head: exact function EXECUTE, column and table grants, and no PUBLIC path. */
+async function expectHeadPrivileges(pool: Pool): Promise<void> {
+  const row = (await pool.query<Record<string, boolean>>(`
+    SELECT has_function_privilege('aegis_app', 'aegis_authority.store_chunk_embedding(uuid,uuid,text,text,text)', 'EXECUTE') AS store_execute,
+           has_function_privilege('aegis_app', 'aegis_authority.embeddable_chunk(uuid,uuid)', 'EXECUTE') AS gate_execute,
+           has_function_privilege('public', 'aegis_authority.store_chunk_embedding(uuid,uuid,text,text,text)', 'EXECUTE') AS public_store,
+           has_function_privilege('public', 'aegis_authority.decode_fields(bytea)', 'EXECUTE') AS public_decoder,
+           has_table_privilege('aegis_app', 'aegis.chunk_embeddings', 'INSERT') AS direct_insert,
+           has_any_column_privilege('aegis_app', 'aegis.chunk_embeddings', 'INSERT') AS column_insert,
+           has_table_privilege('aegis_app', 'aegis_authority.keys', 'SELECT') AS app_reads_keys`)).rows[0];
+  expect(row).toEqual({ store_execute: true, gate_execute: false, public_store: false, public_decoder: false, direct_insert: false,
+    column_insert: false, app_reads_keys: false });
+}
+
+/**
+ * Seeds one synthetic case and its audit record before the upgrade, through the path supported at the baseline.
+ * - 027: the fixture role (SET ROLE aegis_fixture) with the fixture access mode and the tenant context. The audit trigger of that era
+ *   records the case.
+ * - 028 and later: a verified case_write assertion on the application login. The keys are provisioned in this disposable database only.
+ * RLS and the audit trigger stay enabled throughout. No administrator bypass is introduced.
+ */
+async function seedCase(db: { url: string; pool: Pool }, baseline: string): Promise<string> {
+  await db.pool.query(`INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ($1, $2, $3, 'operator')`, [ISSUER, OPERATOR.subject, NORTH]);
+  if (baseline === '027') {
+    const client: PoolClient = await db.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SET LOCAL ROLE aegis_fixture');
+      await client.query(`SELECT set_config('aegis.access_mode', 'fixture', true), set_config('aegis.tenant_id', $1, true)`, [NORTH]);
+      const id = (await client.query<{ id: string }>(
+        'INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, $2) RETURNING id', [NORTH, CASE_IDENTIFIER])).rows[0].id;
+      await client.query('COMMIT');
+      return id;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally { client.release(); }
+  }
+  await provisionAuthorityKeys(db.url);
+  const app = createDatabasePool(appUrlFor(db.url), 1);
+  try {
+    return await withBoundTransaction(app, OPERATOR, NORTH, 'case_write', async (client) =>
+      (await client.query<{ id: string }>('INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, $2) RETURNING id',
+        [NORTH, CASE_IDENTIFIER])).rows[0].id);
+  } finally { await app.end(); }
+}
+
 afterAll(async () => {
   for (const p of pools) await p.end().catch(() => undefined);
   for (const name of created) await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => undefined);
   for (const dir of workDirs) await rm(dir, { recursive: true, force: true });
   await admin.end();
+  restoreAuthorityEnvironment();
 });
 
 const baselines = [
@@ -61,46 +146,73 @@ const baselines = [
   ['028', '028_verified_authority_enforcement.sql'],
   ['029', '029_verified_authority_corrections.sql'],
   ['030', '030_verified_authority_gateway_events.sql'],
+  ['031', '031_verified_authority_remediation.sql'],
 ] as const;
 
-describe.each(baselines)('explicit upgrade from migration %s to the head', (_label, file) => {
-  it('preserves existing memberships and historical execution ownership, and reaches the head with the intended privileges', async () => {
+describe.each(baselines)('explicit upgrade from migration %s to the head', (label, file) => {
+  it('preserves the case, its audit record, memberships and historical execution ownership, and verifies the runtime role', async () => {
     const db = await freshDatabase();
-    const before = await directoryUpTo(file);
-    expect(await migrateDatabase(db.url, appPassword, ingestPassword, before)).toBeGreaterThan(0);
+    expect(await migrateDatabase(db.url, appPassword, ingestPassword, await directoryUpTo(file))).toBeGreaterThan(0);
     await db.pool.query(`INSERT INTO aegis.tenants (id, name) VALUES ($1, 'Synthetic North') ON CONFLICT (id) DO NOTHING`, [NORTH]);
-    await db.pool.query(`INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ($1, $2, $3, 'reader')`, [ISSUER, SUBJECT, NORTH]);
+    await db.pool.query(`INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ($1, $2, $3, 'reader')`, [ISSUER, READER.subject, NORTH]);
     // A historical supported execution, created before the upgrade. Its owner is identified only by the principal reference.
-    const historicalRef = principalDigest(ISSUER, SUBJECT);
+    const historicalRef = principalDigest(ISSUER, READER.subject);
     const execution = await db.pool.query<{ execution_id: string }>(
       `INSERT INTO aegis.agent_executions (tenant_id, idempotency_key, principal_ref, principal_scopes, root_agent, max_depth, max_delegations,
          max_steps, grant_ttl_seconds, max_attempts) VALUES ($1, $2, $3, $4, 'orchestrator', 2, 3, 12, 300, 10) RETURNING execution_id`,
       [NORTH, `upgrade-${randomUUID()}`, historicalRef, ['case:read', 'document:read']]);
     const executionId = execution.rows[0].execution_id;
-    // A synthetic support case created before the upgrade must survive it unchanged.
-    const caseId = (await db.pool.query<{ id: string }>(
-      `INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, 'SYNTHETIC-UPGRADE-001') RETURNING id`, [NORTH])).rows[0].id;
 
-    const head = await migrateDatabase(db.url, appPassword, ingestPassword);
-    expect(head).toBeGreaterThan(0);
+    const caseId = await seedCase(db, label);
+    const caseBefore = await caseRow(db.pool, caseId);
+    const auditBefore = await auditActions(db.pool, caseId);
+    expect(caseBefore).toEqual([{ tenant_id: NORTH, synthetic_case_id: CASE_IDENTIFIER, status: 'open' }]);
+    expect(auditBefore).toEqual(['case.created']);
 
-    // Existing data survives the upgrade unchanged.
-    expect((await db.pool.query('SELECT synthetic_case_id FROM aegis.support_cases WHERE id = $1', [caseId])).rows)
-      .toEqual([{ synthetic_case_id: 'SYNTHETIC-UPGRADE-001' }]);
-    expect((await db.pool.query('SELECT subject, role FROM aegis.memberships WHERE issuer = $1', [ISSUER])).rows)
-      .toEqual([{ subject: SUBJECT, role: 'reader' }]);
+    expect(await migrateDatabase(db.url, appPassword, ingestPassword)).toBeGreaterThan(0);
+
+    // Preservation: the case and its audit record are unchanged, memberships and the historical execution survive.
+    expect(await caseRow(db.pool, caseId)).toEqual(caseBefore);
+    expect(await auditActions(db.pool, caseId)).toEqual(auditBefore);
+    expect((await db.pool.query('SELECT subject, role FROM aegis.memberships WHERE issuer = $1 ORDER BY subject', [ISSUER])).rows)
+      .toEqual([{ subject: OPERATOR.subject, role: 'operator' }, { subject: READER.subject, role: 'reader' }]);
     expect((await db.pool.query('SELECT principal_ref FROM aegis.agent_executions WHERE execution_id = $1', [executionId])).rows)
       .toEqual([{ principal_ref: historicalRef }]);
     expect((await db.pool.query<{ latest: string }>(
       'SELECT version AS latest FROM aegis_migrations.versions ORDER BY version DESC LIMIT 1')).rows[0].latest)
       .toBe('032_verified_authority_least_privilege.sql');
-    // Missing-key fail closed: a freshly upgraded database has no authority key rows and no trusted configuration.
+    await expectHeadPrivileges(db.pool);
+
+    const app = createDatabasePool(appUrlFor(db.url), 2);
+    try {
+      await expect(verifyRuntimeRole(app)).resolves.toBeUndefined();
+      if (label === '027') {
+        // Nothing provisioned the authority keys before this upgrade, so the database refuses a verified-looking assertion (the key is absent).
+        await expect(withBoundTransaction(app, OPERATOR, NORTH, 'case_read', (client) => client.query('SELECT id FROM aegis.support_cases')))
+          .rejects.toMatchObject({ code: '42501' });
+        await provisionAuthorityKeys(db.url);
+      }
+      // Authenticated access after the upgrade, through the verified assertion of the application login.
+      const seen = await withBoundTransaction(app, READER, NORTH, 'case_read',
+        (client) => client.query<{ id: string }>('SELECT id FROM aegis.support_cases WHERE id = $1', [caseId]).then((r) => r.rows));
+      expect(seen).toEqual([{ id: caseId }]);
+    } finally { await app.end(); }
+  }, 180000);
+});
+
+describe('fresh installation at the head', () => {
+  it('installs every migration, verifies the runtime role, and refuses protected access before any authority key is provisioned', async () => {
+    const db = await freshDatabase();
+    expect(await migrateDatabase(db.url, appPassword, ingestPassword)).toBeGreaterThan(0);
     expect((await db.pool.query('SELECT count(*)::int AS n FROM aegis_authority.keys')).rows[0].n).toBe(0);
     expect((await db.pool.query('SELECT count(*)::int AS n FROM aegis_authority.config')).rows[0].n).toBe(0);
-    // The historical principal reference is still the digest the database derives for that issuer and subject.
-    expect((await db.pool.query<{ ref: string }>(
-      `SELECT encode(aegis_crypto.digest(convert_to($1, 'UTF8'), 'sha256'), 'hex') AS ref`, [`principal-v1|${ISSUER}|${SUBJECT}`])).rows[0].ref)
-      .toBe(historicalRef);
+    await expectHeadPrivileges(db.pool);
+    const app = createDatabasePool(appUrlFor(db.url), 1);
+    try {
+      await expect(verifyRuntimeRole(app)).resolves.toBeUndefined();
+      await expect(withBoundTransaction(app, READER, NORTH, 'case_read', (client) => client.query('SELECT id FROM aegis.support_cases')))
+        .rejects.toMatchObject({ code: '42501' });
+    } finally { await app.end(); }
   }, 180000);
 });
 

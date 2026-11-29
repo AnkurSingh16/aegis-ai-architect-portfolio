@@ -415,11 +415,20 @@ describe('tenant-owned document and chunk storage', () => {
   });
 
   it('makes membership revocation effective for new snapshots while preserving an in-flight snapshot', async () => {
+    // The North tenant holds the whole synthetic catalogue and other suites' documents, so the assertion is about snapshot semantics, not cardinality.
+    const visibleDocuments = async (client: { query: (sql: string) => Promise<{ rows: Array<{ id: string; tenant_id: string }> }> }) =>
+      (await client.query('SELECT id, tenant_id FROM aegis.documents ORDER BY id')).rows;
     try {
       await withAuthenticatedTransaction(pool, northPrincipal, north.tenantId, 'read:cases', async (client) => {
-        await admin.query('DELETE FROM aegis.memberships WHERE issuer = $1 AND subject = $2',
-          [documentIssuer, documentNorthSubject]);
-        expect((await client.query('SELECT id FROM aegis.documents')).rows).toEqual([{ id: documents.north.id }]);
+        const before = await visibleDocuments(client);
+        // Tenant isolation holds before revocation: the test-owned North document is visible, and no foreign-tenant document is.
+        expect(before.map((row) => row.id)).toContain(documents.north.id);
+        expect(before.every((row) => row.tenant_id === north.tenantId)).toBe(true);
+        expect(before.map((row) => row.id)).not.toContain(documents.south.id);
+        // Revocation is committed by a separate administrative statement while this snapshot is open.
+        await admin.query('DELETE FROM aegis.memberships WHERE issuer = $1 AND subject = $2', [documentIssuer, documentNorthSubject]);
+        // The repeatable-read snapshot of the in-flight transaction is unchanged by the committed revocation.
+        expect(await visibleDocuments(client)).toEqual(before);
       });
       await expect(withAuthenticatedTransaction(pool, northPrincipal, north.tenantId, 'read:cases', async (client) =>
         client.query('SELECT id FROM aegis.documents'))).rejects.toMatchObject({ status: 403 });
