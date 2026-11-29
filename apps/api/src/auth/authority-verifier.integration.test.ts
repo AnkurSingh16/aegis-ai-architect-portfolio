@@ -203,6 +203,21 @@ describe('verifier: field-specific refusals inside the ORIGINAL transaction (one
     });
   });
 
+  it('refuses a purpose replaced by another SUPPORTED purpose while the original MAC is kept', async () => {
+    await session(app, async (client, bind) => {
+      const base = legit(bind, 'aegis_app');
+      const valid = sign(base);
+      const [version, , originalMac] = valid.split('.');
+      // Same assertion, same binding; only the purpose differs, and it is a purpose the verifier accepts. Only the MAC can catch it.
+      const alternative = encodePayload(fieldValues({ ...base, purpose: 'case_write' })).toString('hex');
+      const tampered = `${version}.${alternative}.${originalMac}`;
+      expect(tampered).not.toBe(valid);
+      await acceptIn(client, valid);
+      expect(await refuseIn(client, tampered)).toEqual(refused);
+      await acceptIn(client, valid);
+    });
+  });
+
   it('refuses an unknown key identifier, with the rest of the assertion valid', async () => {
     await session(app, async (client, bind) => {
       const valid = sign(legit(bind, 'aegis_app'));
