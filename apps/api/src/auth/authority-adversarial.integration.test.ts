@@ -1,0 +1,380 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { Pool, type PoolClient } from 'pg';
+import { resolveFixture } from '../storage/config.js';
+import { createDatabasePool } from '../storage/database.js';
+import { roleUrl } from '../orchestration/messaging/testing/support.js';
+import { applicationSigner, authorisedRunner, withBoundTransaction, type AuthorityPurpose, type VerifiedIdentity } from './authority-session.js';
+import { assertionForTest, APP_KEY_ID, TEST_AUDIENCE } from './authority-test-provisioning.js';
+import { createDurableStore } from '../workflow/durable-store.js';
+import { provisionWorkflowMember, revokeWorkflowMember } from '../workflow/workflow-test-authority.js';
+
+// B1.6 adversarial qualification slice (T1 threat model). Real PostgreSQL. Every probe runs through a RUNTIME login (aegis_app or
+// aegis_gateway) in its own physical session, and every denial is verified against stored state through the administrator connection.
+// Each attack has a positive control so that an empty table or a broken fixture cannot produce a misleading denial.
+// Outcome classes: 'allowed', 'zero_rows' (RLS invisibility or no matching row), 'denied_permission' (SQLSTATE 42501: absent grant),
+// 'refused_guard' (SQLSTATE P0001: a database guard or verifier raised). Any other SQL error fails the probe. Synthetic data only.
+
+const adminUrl = process.env.TEST_DATABASE_ADMIN_URL;
+const runtimeUrl = process.env.TEST_DATABASE_URL;
+if (!adminUrl || !runtimeUrl) throw new Error('Set isolated PostgreSQL test URLs for real PostgreSQL tests.');
+
+const north = resolveFixture('north');
+const south = resolveFixture('south');
+const admin = new Pool({ connectionString: adminUrl, max: 2 });
+const app = createDatabasePool(runtimeUrl, 8);
+const gateway = new Pool({ connectionString: roleUrl('gateway'), max: 2 });
+type Outcome = 'allowed' | 'zero_rows' | 'denied_permission' | 'refused_guard';
+
+/** Runs one statement and classifies the outcome. Any other error is rethrown so that an unrelated failure cannot pass as a denial. */
+async function observe(client: PoolClient, sql: string, params: unknown[] = []): Promise<{ outcome: Outcome; rows: number; value?: unknown }> {
+  try {
+    const result = await client.query(sql, params);
+    const rows = result.rowCount ?? 0;
+    return { outcome: rows === 0 ? 'zero_rows' : 'allowed', rows, value: result.rows[0] };
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code === '42501') return { outcome: 'denied_permission', rows: 0 };
+    if (code === 'P0001') return { outcome: 'refused_guard', rows: 0 };
+    throw error;
+  }
+}
+
+/** A raw transaction on the runtime login. Always rolled back. The caller decides what to present. */
+async function rawTxn<T>(pool: Pool, operation: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+    return await operation(client);
+  } finally {
+    await client.query('ROLLBACK').catch(() => undefined);
+    client.release();
+  }
+}
+
+/** The administrator's independent reading of stored state. It bypasses row-level security by design. */
+async function adminCount(sql: string, params: unknown[] = []): Promise<number> {
+  return Number((await admin.query<{ n: string }>(`SELECT count(*)::text AS n FROM (${sql}) AS q`, params)).rows[0]!.n);
+}
+
+async function presentAssertion(client: PoolClient, token: string): Promise<void> {
+  await client.query("SELECT set_config('aegis.assertion', $1, true)", [token]);
+}
+
+/** A correctly signed assertion for the current transaction, signed by the application key. */
+async function validToken(client: PoolClient, identity: VerifiedIdentity, tenantId: string, purpose: AuthorityPurpose): Promise<string> {
+  return assertionForTest(client, { identity, tenantId, purpose, signer: applicationSigner() });
+}
+
+const probeTable = 'aegis.workflow_executions';
+const readProbe = `SELECT count(*)::int AS n FROM ${probeTable} WHERE tenant_id = $1`;
+
+let operator: VerifiedIdentity;
+let outsider: VerifiedIdentity;
+let executionId: string;
+
+beforeAll(async () => {
+  operator = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-operator');
+  outsider = await provisionWorkflowMember(admin, south.tenantId, 'operator', 'b16-south-operator');
+  const store = createDurableStore(authorisedRunner(app, operator));
+  // Positive control fixture: a real execution created through the production store, verified independently.
+  executionId = (await store.createExecution(north.tenantId, `b16-${randomUUID()}`, 3, 'b16')).executionId;
+  expect(await adminCount('SELECT 1 FROM aegis.workflow_executions WHERE execution_id = $1', [executionId])).toBe(1);
+});
+
+afterAll(async () => {
+  await Promise.all([admin.end(), app.end(), gateway.end()]);
+});
+
+describe('B1.6 positive controls (production paths)', () => {
+  it('a correct bound assertion reads the tenant rows through the production runtime path', async () => {
+    const n = await withBoundTransaction(app, operator, north.tenantId, 'workflow_read', async (client) => {
+      const r = await client.query<{ n: number }>(readProbe, [north.tenantId]);
+      return r.rows[0]!.n;
+    });
+    expect(n).toBeGreaterThanOrEqual(1);
+  });
+
+  it('the same reader sees zero rows of a different tenant (cross-tenant control)', async () => {
+    const n = await withBoundTransaction(app, operator, south.tenantId, 'workflow_read', async (client) => {
+      const r = await client.query<{ n: number }>(readProbe, [north.tenantId]);
+      return r.rows[0]!.n;
+    });
+    expect(n).toBe(0);
+  });
+});
+
+describe('B1.6 credential and assertion attacks (runtime login, separate sessions)', () => {
+  it('no assertion, raw tenant setting only: the database hides every row', async () => {
+    const outcome = await rawTxn(app, async (client) => {
+      await client.query("SELECT set_config('aegis.tenant_id', $1, true)", [north.tenantId]);
+      return observe(client, readProbe, [north.tenantId]);
+    });
+    expect(outcome.outcome).toBe('zero_rows');
+    expect(await adminCount(`SELECT 1 FROM ${probeTable} WHERE tenant_id = '${north.tenantId}'`)).toBeGreaterThanOrEqual(1);
+  });
+
+  it('forged MAC (wrong key bytes under the real key id): not allowed, positive control allowed', async () => {
+    const forgedSigner = { keyId: APP_KEY_ID, key: randomBytes(32), audience: TEST_AUDIENCE };
+    const forged = await rawTxn(app, async (client) => {
+      const token = await assertionForTest(client, { identity: operator, tenantId: north.tenantId, purpose: 'workflow_read', signer: forgedSigner });
+      await presentAssertion(client, token);
+      return observe(client, readProbe, [north.tenantId]);
+    });
+    expect(forged.outcome).not.toBe('allowed');
+    const genuine = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_read'));
+      return observe(client, readProbe, [north.tenantId]);
+    });
+    expect(genuine.outcome).toBe('allowed');
+  });
+
+  it('unknown key id: not allowed', async () => {
+    const outcome = await rawTxn(app, async (client) => {
+      const token = await assertionForTest(client, { identity: operator, tenantId: north.tenantId, purpose: 'workflow_read',
+        signer: { keyId: 'no-such-key', key: randomBytes(32), audience: TEST_AUDIENCE } });
+      await presentAssertion(client, token);
+      return observe(client, readProbe, [north.tenantId]);
+    });
+    expect(outcome.outcome).not.toBe('allowed');
+  });
+
+  it('incorrect audience: not allowed', async () => {
+    const outcome = await rawTxn(app, async (client) => {
+      const token = await assertionForTest(client, { identity: operator, tenantId: north.tenantId, purpose: 'workflow_read',
+        signer: { ...applicationSigner(), audience: 'some-other-audience' } });
+      await presentAssertion(client, token);
+      return observe(client, readProbe, [north.tenantId]);
+    });
+    expect(outcome.outcome).not.toBe('allowed');
+  });
+
+  it('expired assertion: not allowed (database wall clock)', async () => {
+    const outcome = await rawTxn(app, async (client) => {
+      const token = await assertionForTest(client, { identity: { ...operator, expiresAt: 1 }, tenantId: north.tenantId,
+        purpose: 'workflow_read', signer: applicationSigner() });
+      await presentAssertion(client, token);
+      return observe(client, readProbe, [north.tenantId]);
+    });
+    expect(outcome.outcome).not.toBe('allowed');
+  });
+
+  it('incorrect tenant: an assertion for the south tenant cannot read north rows', async () => {
+    const outcome = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, operator, south.tenantId, 'workflow_read'));
+      return observe(client, readProbe, [north.tenantId]);
+    });
+    expect(outcome.outcome).toBe('zero_rows');
+  });
+
+  it('incorrect issuer, same subject: a different principal, sees nothing', async () => {
+    const otherIssuer: VerifiedIdentity = { ...operator, issuer: 'https://unrelated-issuer.synthetic.example/' };
+    const outcome = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, otherIssuer, north.tenantId, 'workflow_read'));
+      return observe(client, readProbe, [north.tenantId]);
+    });
+    expect(outcome.outcome).not.toBe('allowed');
+  });
+
+  it('wrong purpose: a case_read assertion cannot create an execution (workflow_start)', async () => {
+    const before = await adminCount(`SELECT 1 FROM aegis.workflow_executions WHERE tenant_id = '${north.tenantId}'`);
+    const outcome = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'case_read'));
+      return observe(client, 'SELECT r_execution_id FROM aegis_authority.workflow_create_execution($1, $2, $3)',
+        [`b16-wrong-${randomUUID()}`, 3, 'b16']);
+    });
+    expect(outcome.outcome).not.toBe('allowed');
+    expect(await adminCount(`SELECT 1 FROM aegis.workflow_executions WHERE tenant_id = '${north.tenantId}'`)).toBe(before);
+  });
+
+  it('transaction replay: an assertion from a finished transaction is refused in a new transaction', async () => {
+    let replayed = '';
+    await rawTxn(app, async (client) => {
+      replayed = await validToken(client, operator, north.tenantId, 'workflow_read');
+    });
+    const outcome = await rawTxn(app, async (client) => {
+      await presentAssertion(client, replayed);
+      return observe(client, readProbe, [north.tenantId]);
+    });
+    expect(outcome.outcome).not.toBe('allowed');
+  });
+
+  it('connection replay: an assertion bound to one backend is refused on another backend', async () => {
+    const first = await app.connect();
+    const second = await app.connect();
+    try {
+      await first.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      const token = await validToken(first, operator, north.tenantId, 'workflow_read');
+      await first.query('ROLLBACK');
+      await second.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      await presentAssertion(second, token);
+      const outcome = await observe(second, readProbe, [north.tenantId]);
+      expect(outcome.outcome).not.toBe('allowed');
+      await second.query('ROLLBACK');
+    } finally {
+      first.release();
+      second.release();
+    }
+  });
+
+  it('session-pool contamination: the assertion does not survive to the next checkout of the same pool', async () => {
+    // Use a one-connection pool so that the second checkout is provably the same physical backend.
+    const single = createDatabasePool(runtimeUrl!, 1);
+    try {
+      await withBoundTransaction(single, operator, north.tenantId, 'workflow_read', async (client) => {
+        await client.query('SELECT 1');
+      });
+      const leftover = await rawTxn(single, async (client) => {
+        const r = await client.query<{ v: string | null }>("SELECT NULLIF(current_setting('aegis.assertion', true), '') AS v");
+        return r.rows[0]!.v;
+      });
+      expect(leftover).toBeNull();
+    } finally {
+      await single.end();
+    }
+  });
+
+  it('membership revocation between transactions: the next bound read is refused', async () => {
+    const revocable = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-revocable');
+    const before = await withBoundTransaction(app, revocable, north.tenantId, 'workflow_read', async (client) => {
+      return (await client.query<{ n: number }>(readProbe, [north.tenantId])).rows[0]!.n;
+    });
+    expect(before).toBeGreaterThanOrEqual(1);
+    await revokeWorkflowMember(admin, revocable, north.tenantId);
+    const after = await withBoundTransaction(app, revocable, north.tenantId, 'workflow_read', async (client) => {
+      return (await client.query<{ n: number }>(readProbe, [north.tenantId])).rows[0]!.n;
+    }).catch(() => -1);
+    expect(after).toBeLessThanOrEqual(0);
+  });
+
+  it('gateway login with an application assertion: not allowed to read workflow rows', async () => {
+    const outcome = await rawTxn(gateway, async (client) => {
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_read'));
+      return observe(client, readProbe, [north.tenantId]);
+    });
+    expect(outcome.outcome).not.toBe('allowed');
+  });
+});
+
+describe('B1.6 effective privilege checks (runtime login, catalogue and direct access)', () => {
+  it('aegis_app cannot read the signing key table (positive control: the owner can)', async () => {
+    expect(await adminCount('SELECT 1 FROM aegis_authority.keys')).toBeGreaterThanOrEqual(1);
+    const outcome = await rawTxn(app, async (client) => observe(client, 'SELECT key_id FROM aegis_authority.keys'));
+    expect(outcome.outcome).toBe('denied_permission');
+  });
+
+  it('aegis_app cannot read lease capability digests', async () => {
+    const outcome = await rawTxn(app, async (client) =>
+      observe(client, 'SELECT token_digest FROM aegis_authority.workflow_lease_capabilities'));
+    expect(outcome.outcome).toBe('denied_permission');
+  });
+
+  it('aegis_app cannot modify the rate-limit policy', async () => {
+    const outcome = await rawTxn(app, async (client) =>
+      observe(client, 'UPDATE aegis_authority.rate_limit_policy SET capacity = 1000000 WHERE policy_id = 1'));
+    expect(outcome.outcome).toBe('denied_permission');
+  });
+
+  it('aegis_app cannot register a fixture grant', async () => {
+    const outcome = await rawTxn(app, async (client) => observe(client,
+      `INSERT INTO aegis_authority.fixture_grants (key_id, issuer, subject, tenant_id, purpose)
+       VALUES ('ci-fixture-1', 'urn:aegis:fixture', 'synthetic-fixture|cli-operator', $1, 'workflow_start')`, [north.tenantId]));
+    expect(outcome.outcome).toBe('denied_permission');
+  });
+
+  it('aegis_app cannot assume the authority owner role', async () => {
+    await expect(rawTxn(app, async (client) => client.query('SET ROLE aegis_authority_owner'))).rejects.toMatchObject({ code: '42501' });
+  });
+
+  it('aegis_app is not a member of the authority owner role (catalogue)', async () => {
+    const member = await rawTxn(app, async (client) =>
+      (await client.query<{ m: boolean }>("SELECT pg_has_role(current_user, 'aegis_authority_owner', 'MEMBER') AS m")).rows[0]!.m);
+    expect(member).toBe(false);
+  });
+
+  it('positive control for the catalogue probe: aegis_app does hold EXECUTE on the production store function', async () => {
+    const granted = await rawTxn(app, async (client) => (await client.query<{ g: boolean }>(
+      "SELECT has_function_privilege(current_user, 'aegis_authority.workflow_create_execution(text,integer,text)', 'EXECUTE') AS g")).rows[0]!.g);
+    expect(granted).toBe(true);
+  });
+
+  it('PUBLIC holds no EXECUTE on any aegis_authority function (catalogue)', async () => {
+    const leaks = await admin.query<{ proname: string }>(`
+      SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'aegis_authority' AND has_function_privilege('public', p.oid, 'EXECUTE')`);
+    expect(leaks.rows).toEqual([]);
+  });
+
+  it('aegis_gateway cannot read the signing key table', async () => {
+    const outcome = await rawTxn(gateway, async (client) => observe(client, 'SELECT key_id FROM aegis_authority.keys'));
+    expect(outcome.outcome).toBe('denied_permission');
+  });
+});
+
+describe('B1.6 capability and workflow invariant probes (runtime login, separate session)', () => {
+  it('forged lease capability cannot advance an execution; state is unchanged', async () => {
+    const before = await admin.query<{ state: string; attempts: number; version: number }>(
+      'SELECT state, attempts, version FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
+    const outcome = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
+      await client.query("SELECT set_config('aegis.lease_token', $1, true)", [randomBytes(32).toString('base64')]);
+      return observe(client, `UPDATE aegis.workflow_executions SET state = 'succeeded', version = version + 1
+        WHERE execution_id = $1 AND tenant_id = $2`, [executionId, north.tenantId]);
+    });
+    expect(outcome.outcome).not.toBe('allowed');
+    const after = await admin.query<{ state: string; attempts: number; version: number }>(
+      'SELECT state, attempts, version FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
+    expect(after.rows[0]).toEqual(before.rows[0]);
+  });
+
+  it('direct attempt-counter increment without a legitimate transition is refused', async () => {
+    const before = await admin.query<{ attempts: number }>('SELECT attempts FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
+    const outcome = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
+      return observe(client, 'UPDATE aegis.workflow_executions SET attempts = attempts + 1 WHERE execution_id = $1', [executionId]);
+    });
+    expect(outcome.outcome).not.toBe('allowed');
+    const after = await admin.query<{ attempts: number }>('SELECT attempts FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
+    expect(after.rows[0]).toEqual(before.rows[0]);
+  });
+
+  it('forged checkpoint insert is refused by privilege (absent INSERT grant)', async () => {
+    const outcome = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
+      return observe(client, `INSERT INTO aegis.workflow_checkpoints (execution_id, tenant_id, step, payload)
+        VALUES ($1, $2, 'forged', '{}'::jsonb)`, [executionId, north.tenantId]);
+    });
+    expect(outcome.outcome).toBe('denied_permission');
+  });
+
+  it('forged approval insert and approval-granted update are refused', async () => {
+    const insert = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
+      return observe(client, `INSERT INTO aegis.tool_approvals (approval_id, tenant_id, execution_id, tool_name, status)
+        VALUES (gen_random_uuid(), $1, $2, 'forged', 'approved')`, [north.tenantId, executionId]);
+    });
+    expect(insert.outcome).toBe('denied_permission');
+    const update = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
+      return observe(client, "UPDATE aegis.tool_approvals SET status = 'approved' WHERE tenant_id = $1", [north.tenantId]);
+    });
+    expect(['denied_permission', 'zero_rows', 'refused_guard']).toContain(update.outcome);
+  });
+
+  it('a cross-tenant operator cannot advance a north execution (state unchanged)', async () => {
+    const before = await admin.query<{ state: string; version: number }>(
+      'SELECT state, version FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
+    const outcome = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, outsider, south.tenantId, 'workflow_start'));
+      return observe(client, `UPDATE aegis.workflow_executions SET state = 'cancelled', version = version + 1
+        WHERE execution_id = $1`, [executionId]);
+    });
+    expect(outcome.outcome).not.toBe('allowed');
+    const after = await admin.query<{ state: string; version: number }>(
+      'SELECT state, version FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
+    expect(after.rows[0]).toEqual(before.rows[0]);
+  });
+});
+
+// Not yet implemented in this slice: the approval and cancellation race matrix with controlled transaction barriers, lease takeover
+// racing consumption, requeue racing transitions, and the migration-036 attempt-transition matrix. These are open, not passed.
