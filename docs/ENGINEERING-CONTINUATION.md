@@ -3,7 +3,7 @@
 Concise state for recovering the work after compaction or a new session. No secrets, keys or capability values are recorded here.
 
 ## Current milestone
-B1.6 adversarial F3 qualification (in progress). B1.6 and F3 are not closed. Exact head with passing CI: `9f5e16b3d2c8ccc2ede43295224a340b1f886d6c` (run 46412441060, success). See [docs/F3-B1-6-QUALIFICATION.md](F3-B1-6-QUALIFICATION.md) for the evidence table and the open list.
+B1.6 adversarial F3 qualification (in progress). B1.6 and F3 are not closed. Exact head with passing CI: `52be382cb3f82e641f22e9cc37c9182ca17996de` (run 46467543770, success; PostgreSQL 617 passed, 11 skipped; adversarial 76). See [docs/F3-B1-6-QUALIFICATION.md](F3-B1-6-QUALIFICATION.md) for the evidence table and the open list.
 
 ## SHAs (key)
 - Qualified B1.5 implementation: `cadec797d98d1d70af4e5ef5363aa262c9ee11b7` (CI run 46359804680, job 141652170755, success).
@@ -15,10 +15,11 @@ B1.6 adversarial F3 qualification (in progress). B1.6 and F3 are not closed. Exa
 - `037_api_login_agent_event_privileges.sql`: revokes the API login's sequence USAGE on the three agent event identity sequences (the table privileges were already removed by migration 018, so the table revoke is a restatement). Migrations 001 to 036 are unchanged.
 
 ## Open items (B1.6)
-- Indirect access through every reachable definer: not exhaustively probed.
-- Same-shape positive controls for four write probes in the credential matrix.
-- Repository security review of `9f5e16b` (the last review ran on `eda3664`).
-- Update `docs/F3-AUTHORITY-INVENTORY.md`, `docs/F3-B1-5-ENFORCEMENT.md` and the PR #84 description with the SHAs and run IDs above. Not done in this pass.
+- Indirect access through every reachable definer: not exhaustively probed (29 definers; reachability walk not done).
+- Earlier weak probes (random-UUID update accepting `zero_rows`; forged-lease and attempt-counter probes accepting three outcomes): tighten to exact SQLSTATE and messages on genuine rows.
+- Fresh repository security review of `52be382` with git access. The review of `fd42b15` was partial (no git access) and found the weak approval probe, fixed in `52be382`.
+- Same-shape positive controls for the four write probes: done in `fd42b15` and `52be382` (approval and checkpoint), recorded in the qualification record.
+- Documents updated to `52be382` in this pass: F3-AUTHORITY-INVENTORY, F3-B1-5-ENFORCEMENT, F3-B1-6-QUALIFICATION. PR #84 description: see the next action.
 - Coverage and build gates: the CI job passed at `9f5e16b`; individual gates were not re-run locally.
 
 ## Decided, not remediated (B1.6)

@@ -153,3 +153,11 @@ Application workflow, approval and rate-limit authority is qualified on `cadec79
 job 141652170755, success). The purpose matrix, the migration history 033–036, the residual limitations and the catalogue are in
 `docs/F3-B1-5-ENFORCEMENT.md`. The `workflow_*`, `tool_approvals` and `rate_limit_buckets` rows of "Post-B1.4 status" are superseded by that
 record. The orchestrator, ingestion and fixture rows stay open.
+
+## B1.6 status pointer (in progress)
+
+B1.6 is not closed. Its latest exact-head implementation evidence is `52be382cb3f82e641f22e9cc37c9182ca17996de` (CI run 46467543770,
+success): PostgreSQL 617 passed and 11 skipped; adversarial file 76 tests. Migration 037 revokes the API login's `USAGE` on three agent event
+identity sequences; its table revokes restate migration 018, which had already removed those table privileges. The six `SECURITY DEFINER`
+search-path exceptions and the reasons for retaining them are in `docs/F3-B1-6-QUALIFICATION.md`. The authority rows above that concern
+orchestrator, ingestion and fixture policies remain open. Nothing in this section is a technical PASS for F3.
