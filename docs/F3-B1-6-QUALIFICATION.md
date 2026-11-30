@@ -10,9 +10,9 @@ This document records only what has been run in CI on an exact head. Items marke
 | --- | --- |
 | Qualified B1.5 implementation | `cadec797d98d1d70af4e5ef5363aa262c9ee11b7` (run 46359804680, job 141652170755, success) |
 | B1.5 documentation | `f603208ed273641d149340836765419a1df5ddfa` (run 46360436880, success) |
-| Latest exact-head B1.6 implementation evidence | `52be382cb3f82e641f22e9cc37c9182ca17996de` (run 46467543770, success) |
-| PostgreSQL step at `52be382` | 617 passed, 11 skipped (the original environment-gated skips), 0 failed |
-| Adversarial file at `52be382` | `apps/api/src/auth/authority-adversarial.integration.test.ts`: 76 tests, all passing |
+| Latest exact-head B1.6 implementation evidence | `6c33ce24be8169150e0c70e1bdcc0cf7e5356599` (run 46469899885, success) |
+| PostgreSQL step at `6c33ce2` | 617 passed, 11 skipped (the original environment-gated skips), 0 failed |
+| Adversarial file at `6c33ce2` | `apps/api/src/auth/authority-adversarial.integration.test.ts`: 76 tests, all passing |
 | Unit and web at `52be382` | API 122 files and 1,187 tests passed; web 6 files and 75 tests passed |
 | Build, whitespace, Terraform at `52be382` | `npm run build` passed; `git diff --check` passed; `terraform fmt -check` and `terraform validate` ("Success! The configuration is valid.") passed; the coverage step is part of the passing job |
 | Documentation head | `fa64a4f` (run 46413209136, success; docs-only on top of `9f5e16b`, with the same PostgreSQL totals at that head) |
@@ -39,6 +39,7 @@ Exact-head runs at B1.6, with their results (none of the failed ones is evidence
 | `fd42b15` | 46465710704 | success | same-row positive controls for the approval and checkpoint write probes |
 | `c106850` | 46466645694 | failure | forged approval probe asserted under the wrong purpose; the denial was privilege, not the guard. Not evidence |
 | `52be382` | 46467543770 | success | requester rule tested through the production decision path; direct write asserted as privilege denial |
+| `6c33ce2` | 46469899885 | success | review-driven test fixes: requester decider grant shown; checkpoint denials pinned to privilege messages; column INSERT grant checked; capability absence asserted as a boolean. Current exact head with passing CI |
 
 Superseded and not evidence: `1518ead`, `a655d42`, `c1c51ef`, `937ed43`, and every failed head above.
 
@@ -86,7 +87,7 @@ Each of the six exceptions is a `SECURITY DEFINER` function that keeps the pin i
 
 1. **Indirect access through every reachable definer**: not exhaustively probed. There are 29 `SECURITY DEFINER` functions in the migrations (inventory by parsing; see the search-path section). The direct-execute, search-path and privilege checks cover them, but a full reachability walk from each runtime role through each definer's callers, including indirect writes through definer-owned triggers, is not done.
 2. **Weak probes in the earlier write and invariant block**: the forged-insert probe that updates a random UUID accepts `zero_rows` (it proves no row was changed, not that the rule refused a real row); the forged-lease and attempt-counter probes accept any of three outcomes. They need the same tightening as the approval probe: exact SQLSTATE and message, and a genuine row.
-3. **Repository security review of the final head**: a read-only review ran on `fd42b15`. It had no git access and did not read this record, so its coverage was partial. It found the weak approval probe, which is fixed in `52be382` (tested through the production path). A fresh review of `52be382` with full repository access has not been run.
+3. **Repository security review of the final head**: read-only reviews ran on `fd42b15` (partial: no git access) and on the full B1.6 diff `cadec797..52be382` (`aegis-security-reviewer`, with the diff file). The second review's findings were fixed in `6c33ce2`: the requester's decider grant is now shown in the same session; the checkpoint denials assert the privilege message and the column-level INSERT grant is checked directly; capability absence is asserted as a boolean, so a failure cannot print a live capability. These are test-only changes, verified by exact-head CI at `6c33ce2`. A re-review of `6c33ce2` has not been run. Review-noted nits not yet fixed: migration 037 revokes sequence `USAGE` only, and no SELECT check on the sequences is present in the catalogue matrix; the five pins keep a redundant `aegis` schema entry.
 4. **Documents**: `docs/F3-AUTHORITY-INVENTORY.md`, `docs/F3-B1-5-ENFORCEMENT.md` and the PR #84 description are updated in this pass to cite `52be382`. Their statements are limited to the evidence above.
 5. **Gates**: the CI job at `52be382` passed the lint, typecheck, unit, web, PostgreSQL, build, whitespace, Terraform and coverage steps. Coverage percentages for this head are in its raw log, not restated here. Local individual gates were not re-run in this pass.
 6. **Strengthen the search-path pin wording** (optional): dropping `, aegis` from the five pins is a coordinated code change and is not required for B1.6.

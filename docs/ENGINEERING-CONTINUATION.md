@@ -3,7 +3,7 @@
 Concise state for recovering the work after compaction or a new session. No secrets, keys or capability values are recorded here.
 
 ## Current milestone
-B1.6 adversarial F3 qualification (in progress). B1.6 and F3 are not closed. Exact head with passing CI: `52be382cb3f82e641f22e9cc37c9182ca17996de` (run 46467543770, success; PostgreSQL 617 passed, 11 skipped; adversarial 76). See [docs/F3-B1-6-QUALIFICATION.md](F3-B1-6-QUALIFICATION.md) for the evidence table and the open list.
+B1.6 adversarial F3 qualification (in progress). B1.6 and F3 are not closed. Exact head with passing CI: `6c33ce24be8169150e0c70e1bdcc0cf7e5356599` (run 46469899885, success; PostgreSQL 617 passed, 11 skipped; adversarial 76). See [docs/F3-B1-6-QUALIFICATION.md](F3-B1-6-QUALIFICATION.md) for the evidence table and the open list.
 
 ## SHAs (key)
 - Qualified B1.5 implementation: `cadec797d98d1d70af4e5ef5363aa262c9ee11b7` (CI run 46359804680, job 141652170755, success).

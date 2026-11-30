@@ -100,4 +100,4 @@ side effect. F2, F4, F7 and T2 remain open and unaccepted.
 
 The B1.5 technical PASS above stands for its stated scope on `cadec797`. It is not changed by B1.6. Migration 037 (B1.6) revokes the
 API login's sequence `USAGE` on the three agent event identity sequences; its table revokes restate migration 018. Current B1.6 status and
-open items are in `docs/F3-B1-6-QUALIFICATION.md`, with exact-head evidence at `52be382` (run 46467543770, success).
+open items are in `docs/F3-B1-6-QUALIFICATION.md`, with exact-head evidence at `6c33ce2` (run 46469899885, success).
