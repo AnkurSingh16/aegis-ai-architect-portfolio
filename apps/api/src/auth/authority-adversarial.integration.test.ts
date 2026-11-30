@@ -721,6 +721,139 @@ describe('B1.6 attempt-transition and workflow invariant matrix (migration 036 g
   }, 60_000);
 });
 
+/** Holds a row lock from the administrator connection, so that runtime operations queue behind it in a known order. */
+async function holdLock(sql: string, params: unknown[]): Promise<{ release: () => Promise<void> }> {
+  const client = await admin.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(sql, params);
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    client.release();
+    throw error;
+  }
+  // Idempotent: a second call must not touch a client that has already returned to the pool.
+  let finished = false;
+  return {
+    release: async () => {
+      if (finished) return;
+      finished = true;
+      try { await client.query('COMMIT'); } finally { client.release(); }
+    },
+  };
+}
+
+/** Polls the administrator's view until at least `count` other sessions are waiting on a lock. A deadline turns a missed barrier into a failure. */
+async function waitForBlocked(count: number): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const blocked = Number((await admin.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()`)).rows[0]!.n);
+    if (blocked >= count) return;
+    if (Date.now() > deadline) throw new Error(`expected ${count} statements queued on a lock, saw ${blocked}`);
+    await sleep(50);
+  }
+}
+
+/** Classifies a racing operation. Only a database refusal (42501, P0001) or serialization failure (40001) is accepted as a refusal. */
+async function classifyRace(run: Promise<unknown>): Promise<'ok' | 'false' | 'refused'> {
+  try {
+    const value = await run;
+    return value === false ? 'false' : 'ok';
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code === '42501' || code === 'P0001' || code === '40001') return 'refused';
+    throw error;
+  }
+}
+
+describe('B1.6 barrier races (administrator row locks fix the order; independent stored-state checks)', () => {
+  it('two consumers race for one approved approval: exactly one consumes it, and the stored row shows a single consumption', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const approver = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-race-approver');
+    const approvals = createPostgresApprovalStore(app);
+    const { executionId, token } = await startClaimed(store, `b16-race-${randomUUID()}`, 5 * 60 * 1000);
+    const approvalId = await requestApproval(executionId, token);
+    expect(await approvals.approve(approvalId, north.tenantId, approver)).toBe(true);
+    const consume = () => approvals.consume({ approvalId, tenantId: north.tenantId, executionId, toolName: 'b16-life-tool',
+      actionDigest: 'd'.repeat(64), identity: operator, leaseToken: token });
+    const lock = await holdLock('SELECT approval_id FROM aegis.tool_approvals WHERE approval_id = $1 FOR UPDATE', [approvalId]);
+    let outcomes: Array<'ok' | 'false' | 'refused'>;
+    try {
+      const first = classifyRace(consume());
+      const second = classifyRace(consume());
+      await waitForBlocked(2);
+      await lock.release();
+      outcomes = await Promise.all([first, second]);
+    } finally {
+      await lock.release().catch(() => undefined);
+    }
+    expect(outcomes.filter((o) => o === 'ok')).toHaveLength(1);
+    expect(outcomes.filter((o) => o !== 'ok')).toHaveLength(1);
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'consumed', consumed: true });
+    expect(await adminCount('SELECT 1 FROM aegis.tool_approvals WHERE approval_id = $1 AND consumed_at IS NOT NULL', [approvalId])).toBe(1);
+  }, 30_000);
+
+  it('a decision queued behind a lock until the approval expires is refused by database time, and the approval stays pending', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const approver = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-expiry-approver');
+    const approvals = createPostgresApprovalStore(app);
+    const { executionId, token } = await startClaimed(store, `b16-expire-race-${randomUUID()}`, 5 * 60 * 1000);
+    const approvalId = await approvals.create({ tenantId: north.tenantId, executionId, toolName: 'b16-life-tool', actionDigest: 'd'.repeat(64),
+      identity: operator, expiresAt: new Date(Date.now() + 2000), leaseToken: token });
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'pending' }); // positive control: the request is genuine before the race
+    const lock = await holdLock('SELECT approval_id FROM aegis.tool_approvals WHERE approval_id = $1 FOR UPDATE', [approvalId]);
+    let decision: 'ok' | 'false' | 'refused';
+    try {
+      const pending = classifyRace(approvals.approve(approvalId, north.tenantId, approver));
+      await waitForBlocked(1);
+      await sleep(2500); // wall-clock expiry passes while the decision is queued
+      await lock.release();
+      decision = await pending;
+    } finally {
+      await lock.release().catch(() => undefined);
+    }
+    expect(decision).not.toBe('ok');
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
+  }, 30_000);
+
+  it('cancellation racing an approval request: once both settle, no new approval can be requested, and an approval that was created cannot be consumed', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const approver = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-cancel-race-approver');
+    const approvals = createPostgresApprovalStore(app);
+    const { executionId, token } = await startClaimed(store, `b16-cancel-race-${randomUUID()}`, 5 * 60 * 1000);
+    const lock = await holdLock('SELECT execution_id FROM aegis.workflow_executions WHERE execution_id = $1 FOR UPDATE', [executionId]);
+    let requestOutcome: 'ok' | 'false' | 'refused';
+    let cancelOutcome: unknown;
+    try {
+      const request = classifyRace(requestApproval(executionId, token));
+      const cancel = store.requestCancel(executionId, north.tenantId, new Date(), 'b16-race-cancel-actor', 'race cancel');
+      await waitForBlocked(2);
+      await lock.release();
+      [requestOutcome, cancelOutcome] = [await request, await cancel];
+    } finally {
+      await lock.release().catch(() => undefined);
+    }
+    expect(cancelOutcome).toBe('cancel_requested');
+    expect(await executionRow(executionId)).toMatchObject({ cancel_requested: true, cancel_requested_by: 'b16-race-cancel-actor', state: 'running' });
+    // Whichever order the locks served, no approval can be requested after the cancellation is recorded.
+    expect(await refusedAs(() => requestApproval(executionId, token))).toMatch(/^(42501|P0001)$/);
+    const created = await approvalCountFor(executionId);
+    if (requestOutcome === 'ok') {
+      expect(created).toBe(1);
+      const [approvalId] = (await admin.query<{ approval_id: string }>('SELECT approval_id FROM aegis.tool_approvals WHERE execution_id = $1', [executionId])).rows.map((r) => r.approval_id);
+      expect(await approvals.approve(approvalId!, north.tenantId, approver)).toBe(true);
+      // The cancellation request withdraws side-effect authority: the consumption is refused and the approval stays unconsumed.
+      expect(await classifyRace(approvals.consume({ approvalId: approvalId!, tenantId: north.tenantId, executionId, toolName: 'b16-life-tool',
+        actionDigest: 'd'.repeat(64), identity: operator, leaseToken: token }))).not.toBe('ok');
+      expect(await approvalState(approvalId!)).toMatchObject({ consumed: false });
+    } else {
+      expect(requestOutcome).not.toBe('ok');
+      expect(created).toBe(0);
+    }
+  }, 30_000);
+});
+
 describe('B1.6 effective privilege catalogue (runtime role attributes, membership, definers, policies)', () => {
   it('the runtime login has no superuser, RLS bypass, role or database creation attributes', async () => {
     const attrs = await rawTxn(app, async (client) => (await client.query<{ rolsuper: boolean; rolbypassrls: boolean; rolcreaterole: boolean;
