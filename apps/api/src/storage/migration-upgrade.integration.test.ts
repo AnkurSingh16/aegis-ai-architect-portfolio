@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { copyFile, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,6 +40,33 @@ function restoreAuthorityEnvironment(): void {
     if (name.startsWith('AEGIS_AUTHORITY') || name.startsWith('AEGIS_FIXTURE_AUTHORITY')) delete process.env[name];
   }
   Object.assign(process.env, savedAuthorityEnvironment);
+}
+
+/** The application signer configuration as the process holds it now. Tests set and clear it deliberately and restore it. */
+function snapshotAuthoritySigner(): { keyId?: string; key?: string; audience?: string } {
+  return { keyId: process.env.AEGIS_AUTHORITY_KEY_ID, key: process.env.AEGIS_AUTHORITY_KEY, audience: process.env.AEGIS_AUTHORITY_AUDIENCE };
+}
+
+function clearAuthoritySigner(): void {
+  delete process.env.AEGIS_AUTHORITY_KEY_ID;
+  delete process.env.AEGIS_AUTHORITY_KEY;
+  delete process.env.AEGIS_AUTHORITY_AUDIENCE;
+}
+
+function setAuthoritySigner(signer: { keyId: string; key: Buffer; audience: string }): void {
+  process.env.AEGIS_AUTHORITY_KEY_ID = signer.keyId;
+  process.env.AEGIS_AUTHORITY_KEY = signer.key.toString('base64');
+  process.env.AEGIS_AUTHORITY_AUDIENCE = signer.audience;
+}
+
+function restoreAuthoritySigner(snapshot: { keyId?: string; key?: string; audience?: string }): void {
+  const values: Record<string, string | undefined> = {
+    AEGIS_AUTHORITY_KEY_ID: snapshot.keyId, AEGIS_AUTHORITY_KEY: snapshot.key, AEGIS_AUTHORITY_AUDIENCE: snapshot.audience,
+  };
+  for (const [name, value] of Object.entries(values)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
 }
 
 function urlFor(database: string): string {
@@ -188,8 +215,13 @@ describe.each(baselines)('explicit upgrade from migration %s to the head', (labe
       await expect(verifyRuntimeRole(app)).resolves.toBeUndefined();
       if (label === '027') {
         // Nothing provisioned the authority keys before this upgrade, so the database refuses a verified-looking assertion (the key is absent).
-        await expect(withBoundTransaction(app, OPERATOR, NORTH, 'case_read', (client) => client.query('SELECT id FROM aegis.support_cases')))
-          .rejects.toMatchObject({ code: '42501' });
+        // The client signer is configured deliberately for this check, not inherited from another test.
+        const signer = snapshotAuthoritySigner();
+        setAuthoritySigner({ keyId: 'ci-app-1', key: randomBytes(32), audience: 'aegis-ci-database' });
+        try {
+          await expect(withBoundTransaction(app, OPERATOR, NORTH, 'case_read', (client) => client.query('SELECT id FROM aegis.support_cases')))
+            .rejects.toMatchObject({ code: '42501' });
+        } finally { restoreAuthoritySigner(signer); }
         await provisionAuthorityKeys(db.url);
       }
       // Authenticated access after the upgrade, through the verified assertion of the application login.
@@ -201,18 +233,73 @@ describe.each(baselines)('explicit upgrade from migration %s to the head', (labe
 });
 
 describe('fresh installation at the head', () => {
-  it('installs every migration, verifies the runtime role, and refuses protected access before any authority key is provisioned', async () => {
+  it('installs every migration and distinguishes a missing signer, a missing database key and a missing database configuration', async () => {
     const db = await freshDatabase();
     expect(await migrateDatabase(db.url, appPassword, ingestPassword)).toBeGreaterThan(0);
     expect((await db.pool.query('SELECT count(*)::int AS n FROM aegis_authority.keys')).rows[0].n).toBe(0);
     expect((await db.pool.query('SELECT count(*)::int AS n FROM aegis_authority.config')).rows[0].n).toBe(0);
     await expectHeadPrivileges(db.pool);
-    const app = createDatabasePool(appUrlFor(db.url), 1);
+    const app = createDatabasePool(appUrlFor(db.url), 2);
+    // The grant the database computes for the application login: the same SQL the policies use, not a row count of a protected table.
+    const boundGrant = (identity: VerifiedIdentity) => withBoundTransaction(app, identity, NORTH, 'case_read',
+      (client) => client.query<{ role: string }>('SELECT g.role FROM aegis_authority.bound_grant($1) g', ['case_read']).then((r) => r.rows));
+    const protectedCaseRead = (identity: VerifiedIdentity, caseId: string) => withBoundTransaction(app, identity, NORTH, 'case_read',
+      (client) => client.query<{ id: string }>('SELECT id FROM aegis.support_cases WHERE id = $1', [caseId]).then((r) => r.rows));
+    const signerSnapshot = snapshotAuthoritySigner();
     try {
       await expect(verifyRuntimeRole(app)).resolves.toBeUndefined();
-      await expect(withBoundTransaction(app, READER, NORTH, 'case_read', (client) => client.query('SELECT id FROM aegis.support_cases')))
-        .rejects.toMatchObject({ code: '42501' });
-    } finally { await app.end(); }
+
+      // 1. Missing application signer configuration: the client refuses to sign and never reaches the database.
+      clearAuthoritySigner();
+      await expect(boundGrant(READER)).rejects.toThrow('authority signer unavailable');
+      // The signer is configured deliberately for the rest of this test with a random synthetic test key that matches no database row yet.
+      setAuthoritySigner({ keyId: 'ci-app-1', key: randomBytes(32), audience: 'aegis-ci-database' });
+
+      // 2. Missing database key and configuration: the database refuses the correctly formed, signed assertion (SQLSTATE 42501).
+      await expect(boundGrant(READER)).rejects.toMatchObject({ code: '42501' });
+
+      // 3. Provision the disposable test keys, configuration and memberships. The grant is now computed and returned.
+      await provisionAuthorityKeys(db.url);
+      await db.pool.query(`INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ($1, $2, $3, 'reader'), ($1, $4, $3, 'operator')`,
+        [ISSUER, READER.subject, NORTH, OPERATOR.subject]);
+      await expect(boundGrant(READER)).resolves.toEqual([{ role: 'reader' }]);
+      const caseId = await withBoundTransaction(app, OPERATOR, NORTH, 'case_write', (client) =>
+        client.query<{ id: string }>('INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, $2) RETURNING id', [NORTH, CASE_IDENTIFIER])
+          .then((r) => r.rows[0].id));
+      await expect(protectedCaseRead(READER, caseId)).resolves.toEqual([{ id: caseId }]);
+
+      // 4. Missing database configuration only (keys present): the database refuses, and the protected case is not readable.
+      const configRow = (await db.pool.query<{ singleton: boolean; audience: string; max_clock_skew_seconds: number }>(
+        'SELECT singleton, audience, max_clock_skew_seconds FROM aegis_authority.config')).rows[0];
+      await db.pool.query('DELETE FROM aegis_authority.config');
+      try {
+        await expect(boundGrant(READER)).rejects.toMatchObject({ code: '42501' });
+        await expect(protectedCaseRead(READER, caseId)).rejects.toMatchObject({ code: '42501' });
+      } finally {
+        await db.pool.query('INSERT INTO aegis_authority.config (singleton, audience, max_clock_skew_seconds) VALUES ($1, $2, $3)',
+          [configRow.singleton, configRow.audience, configRow.max_clock_skew_seconds]);
+      }
+      await expect(boundGrant(READER)).resolves.toEqual([{ role: 'reader' }]);
+
+      // 5. Missing database key only (configuration present): the database refuses, and the protected case is not readable.
+      const keyRows = (await db.pool.query<{ key_id: string; key_material: Buffer; key_class: string; not_after: Date | null }>(
+        'SELECT key_id, key_material, key_class, not_after FROM aegis_authority.keys')).rows;
+      await db.pool.query('DELETE FROM aegis_authority.keys');
+      try {
+        await expect(boundGrant(READER)).rejects.toMatchObject({ code: '42501' });
+        await expect(protectedCaseRead(READER, caseId)).rejects.toMatchObject({ code: '42501' });
+      } finally {
+        for (const row of keyRows) {
+          await db.pool.query('INSERT INTO aegis_authority.keys (key_id, key_material, key_class, not_after) VALUES ($1, $2, $3, $4)',
+            [row.key_id, row.key_material, row.key_class, row.not_after]);
+        }
+      }
+      await expect(protectedCaseRead(READER, caseId)).resolves.toEqual([{ id: caseId }]);
+      await expect(verifyRuntimeRole(app)).resolves.toBeUndefined();
+    } finally {
+      restoreAuthoritySigner(signerSnapshot);
+      await app.end();
+    }
   }, 180000);
 });
 
