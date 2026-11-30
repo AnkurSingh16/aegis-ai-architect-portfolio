@@ -32,11 +32,13 @@ export async function verifyRuntimeRole(pool: Pool): Promise<void> {
       AND NOT has_any_column_privilege(current_user, 'aegis.memberships', 'INSERT,UPDATE,REFERENCES')
       AND (SELECT count(*) = 25 AND bool_and(t.relrowsecurity AND t.relforcerowsecurity AND t.relowner <> r.oid)
         FROM aegis_tables t JOIN expected_tables e ON e.name = t.relname)
-      AND NOT has_table_privilege(current_user, 'aegis.rate_limit_buckets', 'DELETE,TRUNCATE,REFERENCES,TRIGGER')
-      AND has_table_privilege(current_user, 'aegis.rate_limit_buckets', 'SELECT')
-      AND has_column_privilege(current_user, 'aegis.rate_limit_buckets', 'tokens', 'UPDATE')
-      AND NOT has_column_privilege(current_user, 'aegis.rate_limit_buckets', 'tenant_id', 'UPDATE')
-      AND NOT has_column_privilege(current_user, 'aegis.rate_limit_buckets', 'bucket_key', 'UPDATE')
+      -- Migration 033: the application login has no direct access to rate-limit buckets. Takes go through take_rate_token only.
+      AND NOT has_table_privilege(current_user, 'aegis.rate_limit_buckets', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      AND NOT has_any_column_privilege(current_user, 'aegis.rate_limit_buckets', 'INSERT,UPDATE,REFERENCES')
+      AND has_function_privilege(current_user, 'aegis_authority.take_rate_token(text)', 'EXECUTE')
+      AND has_function_privilege(current_user, 'aegis_authority.workflow_find_start(text)', 'EXECUTE')
+      AND has_function_privilege(current_user, 'aegis_authority.workflow_recoverable(uuid)', 'EXECUTE')
+      AND NOT has_function_privilege(current_user, 'aegis.workflow_execution_guard()', 'EXECUTE')
       AND NOT EXISTS (SELECT 1 FROM expected_tables e WHERE NOT EXISTS
         (SELECT 1 FROM aegis_tables t WHERE t.relname = e.name))
       AND NOT EXISTS (SELECT 1 FROM aegis_tables t WHERE NOT EXISTS

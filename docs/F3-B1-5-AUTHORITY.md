@@ -1,6 +1,6 @@
 # F3 Phase B1.5: remaining application authority (design and call-site inventory)
 
-Status: **design and inventory recorded; implementation not started.** B1.5 is not PASS. F3 remains open until B1.5 and B1.6 are complete.
+Status: **implementation in progress (migration 033 and production code written; exact-head CI not yet verified).** B1.5 is not PASS. F3 remains open until B1.5 and B1.6 are complete.
 Baseline: qualified B1.4 implementation `04d72bbb56e5dbba59cf190a0ad9a0f171270239` (see `docs/F3-B1-4-ENFORCEMENT.md` section 11).
 
 ## 1. Scope of B1.5
@@ -127,3 +127,42 @@ Each item needs a positive control, a negative control, and independent verifica
   are updated to 033 in the same change.
 - The rate-limit configuration moves into the database. Existing tests that vary capacity must change the policy through the administrator
   connection, and restore it afterwards.
+
+## 10. Owner corrections incorporated (implementation)
+
+These decisions replace the corresponding parts of sections 3 to 6 where they differ.
+
+- **Approval-to-execution binding is implemented, not deferred.** `aegis.tool_approvals` gains `execution_id`, with a composite foreign key
+  `(tenant_id, execution_id)` to `workflow_executions`, so an approval cannot name another tenant's execution. Requester and decider are
+  principal references (SHA-256 of `principal-v1|issuer|subject`, the same derivation as `bound_grant`). Consumption is one `UPDATE` whose
+  `WHERE` clause carries the approval id, tenant, execution, tool name, action digest, `approved` status and database-clock expiry. No
+  application-side pre-check decides consumption. Historical approvals (no execution, no requester reference) are kept and cannot be consumed
+  or decided.
+- **Identity is issuer plus subject.** The subject-only CHECK (`approved_by <> requested_by`) is removed, because the same subject under another
+  issuer is a different principal. Self-decision is refused by `tool_approvals_no_self_decision` on the references.
+- **Recorded decider for rejection as well as approval.** `decided_by_ref` is set by the trigger for both outcomes. `decided_at` and
+  `consumed_at` are set by `clock_timestamp()`, and cannot be changed afterwards.
+- **Lifetime.** A new approval must expire in the future and at most one hour ahead, by the database clock.
+- **Workflow state is guarded by the database, not only by the store.** Triggers enforce: creation defaults; the legal transition table;
+  version advancing by exactly one per state change; attempts moving forward by at most one and never past the stored budget; approval
+  references and approval grants backed by a real approval of the same execution; cancellation flag set once, with the requester derived; lease
+  holder named in the transaction (`aegis.lease_owner`, a random per-attempt owner) for any change to a held lease, and a valid lease for an
+  attempt to start or finish; terminal states immutable; checkpoints accepted only for the execution's current state, version and attempt
+  count, with the actor derived from the bound grant.
+- **Ownership and recovery.** Driving and cancellation are restricted to the starter. `started_by_ref` is derived by the trigger and is not
+  writable by the caller. Legacy executions (no starter reference) are readable under `workflow_read` but not drivable. Recovery (`workflow_requeue`,
+  operator role) moves a failed execution to `retry_wait` only while its starter is still a tenant member; otherwise it returns
+  `not_recoverable` (HTTP 409). Recovery never changes the starter and never mints the starter's identity. The retry runs when the initiating
+  principal re-submits the same Idempotency-Key (the response says `resumeBy: initiating_principal`). **Limitation:** there is no separately
+  trusted delegated-recovery authority; if the starter has left the tenant, the execution stays `failed` until an administrator acts outside this
+  API.
+- **Idempotency across principals.** A key used by another principal in the same tenant returns `409` and names no execution. The store
+  lookup (`workflow_find_start`) reveals an id only to the principal that started it.
+- **Rate limits.** Capacity 60 and refill 20 per second are retained as provisional values, held in `aegis_authority.rate_limit_policy`
+  (owner-controlled). Buckets must be registered in `aegis_authority.rate_limit_bucket_keys`; an unregistered bucket is refused. The application
+  login has no privilege on `aegis.rate_limit_buckets`. The tenant comes from the bound grant and time from the database clock. The values are
+  not production-calibrated.
+- **Purpose-to-login mapping.** All six new purposes are established only through `aegis_app`. The verifier refuses them through any other login.
+  `workflow_bookkeeping` remains reserved for `aegis_orchestrator`. Fixture identities cannot use any of the six.
+- **Known residuals after B1.5.** The orchestrator and agent tables and their raw writers (section 7) are not changed. The execution store used by
+  the orchestrator path still runs under `TenantRunner`.

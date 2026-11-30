@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
-import { createTestAuthentication } from '../auth/test-authentication.js';
+import { createTestAuthentication, TEST_ISSUER } from '../auth/test-authentication.js';
+import { principalRef } from '../auth/principal-ref.js';
 import { actionDigest, type ApprovalRecord, type ApprovalStore, type RequestContext, ToolGateway, verifiedRequestContext } from '../security/tool-policy-gateway.js';
 import { createToolDispatcher, type ToolHandler } from './tool-dispatcher.js';
 
@@ -12,10 +13,10 @@ function store(records: ApprovalRecord[]): ApprovalStore & { writes: number } {
   const state = { writes: 0, byId: new Map(records.map((r) => [r.approvalId, { ...r }])) };
   return {
     get: async (id, tenantId) => { const r = state.byId.get(id); return r && r.tenantId === tenantId ? r : undefined; },
-    consume: async (id) => {
-      const r = state.byId.get(id);
+    consume: async (request) => {
+      const r = state.byId.get(request.approvalId);
       if (!r || r.status !== 'approved') return false;
-      state.byId.set(id, { ...r, status: 'consumed' });
+      state.byId.set(request.approvalId, { ...r, status: 'consumed' });
       state.writes += 1;
       return true;
     },
@@ -36,13 +37,15 @@ function dispatcherWith(approvals: ApprovalStore, sideEffects: { count: number }
   return createToolDispatcher(gateway, new Map([['case.close', handler]]));
 }
 
+const EXECUTION = '44444444-4444-4444-8444-444444444444';
 let ctx!: RequestContext;
 beforeAll(async () => {
   const auth = await createTestAuthentication();
-  ctx = verifiedRequestContext(await auth.principal('user-1', ['cases:write']), { tenantId: 'tenant-a', agentId: 'triage-agent', now: NOW });
+  ctx = verifiedRequestContext(await auth.principal('user-1', ['cases:write']), { tenantId: 'tenant-a', agentId: 'triage-agent', now: NOW, executionId: EXECUTION });
 });
 const approved = (approvalId: string, overrides: Partial<ApprovalRecord> = {}): ApprovalRecord => ({
   approvalId, tenantId: 'tenant-a', actionDigest: digest, status: 'approved', approvedBy: 'reviewer-9',
+  requestedByRef: principalRef(TEST_ISSUER, 'user-1'), decidedByRef: principalRef(TEST_ISSUER, 'reviewer-9'), executionId: EXECUTION, toolName: 'case.close',
   expiresAt: new Date(NOW.getTime() + 60_000), ...overrides,
 });
 

@@ -27,7 +27,7 @@ export const LIMITS = {
   fieldCount: 14,
 } as const;
 export const PURPOSES = ['case_read', 'case_write', 'embedding_write', 'investigation_create', 'investigation_read', 'investigation_cancel',
-  'workflow_bookkeeping'] as const;
+  'workflow_bookkeeping', 'workflow_start', 'workflow_read', 'workflow_drive', 'workflow_requeue', 'approval_decide', 'rate_limit_take'] as const;
 export type Purpose = (typeof PURPOSES)[number];
 export const SCOPES = ['read:cases', 'write:cases'] as const;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

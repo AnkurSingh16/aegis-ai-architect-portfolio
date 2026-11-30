@@ -8,12 +8,18 @@ import { AuthorizationError } from './token.js';
 // Missing or malformed signing configuration fails closed: no unsigned or fallback authority is ever produced.
 
 /** Operation purposes the application may request. Each maps to one permitted scope and membership rule in the database (migration 028). */
-export type AuthorityPurpose = 'case_read' | 'case_write' | 'embedding_write' | 'investigation_read' | 'investigation_create' | 'investigation_cancel';
+export type AuthorityPurpose = 'case_read' | 'case_write' | 'embedding_write' | 'investigation_read' | 'investigation_create' | 'investigation_cancel'
+  | 'workflow_start' | 'workflow_read' | 'workflow_drive' | 'workflow_requeue' | 'approval_decide' | 'rate_limit_take';
+
+/** Purposes that need the write scope and an operator membership. */
+const WRITE_PURPOSES: readonly AuthorityPurpose[] = ['case_write', 'embedding_write', 'workflow_requeue', 'approval_decide'];
 
 /** The workload login that may establish each purpose. Gateway purposes never run through the application pool, and vice versa. */
 const LOGIN_FOR: Record<AuthorityPurpose, string> = {
   case_read: 'aegis_app', case_write: 'aegis_app', embedding_write: 'aegis_app',
   investigation_read: 'aegis_gateway', investigation_create: 'aegis_gateway', investigation_cancel: 'aegis_gateway',
+  workflow_start: 'aegis_app', workflow_read: 'aegis_app', workflow_drive: 'aegis_app', workflow_requeue: 'aegis_app',
+  approval_decide: 'aegis_app', rate_limit_take: 'aegis_app',
 };
 
 /** Fixed short lifetime for an assertion. The effective lifetime is the lower of this and the verified token's remaining validity. */
@@ -66,7 +72,7 @@ export interface VerifiedIdentity {
 /** Scope ceiling for a purpose. Derived from the identity's scopes; never wider than them. */
 export function scopeCeilingFor(identity: VerifiedIdentity, purpose: AuthorityPurpose): string {
   const relevant = ['read:cases', 'write:cases'].filter((scope) => identity.scopes.has(scope));
-  const needed = purpose === 'case_write' || purpose === 'embedding_write' ? 'write:cases' : 'read:cases';
+  const needed = WRITE_PURPOSES.includes(purpose) ? 'write:cases' : 'read:cases';
   if (!relevant.includes(needed)) throw new AuthorizationError(403);
   return relevant.sort().join(',');
 }
@@ -146,4 +152,15 @@ export async function withBoundTransaction<T>(pool: Pool, identity: VerifiedIden
 export function boundRunner(pool: Pool, identity: VerifiedIdentity) {
   return <T>(tenantId: string, purpose: AuthorityPurpose, operation: (client: PoolClient) => Promise<T>): Promise<T> =>
     withBoundTransaction(pool, identity, tenantId, purpose, operation);
+}
+
+/**
+ * A per-call runner bound to one verified identity. Each call opens its own transaction, derives a fresh assertion for the tenant and the
+ * purpose, and is refused by the database if the identity is no longer a member. Nothing from an earlier transaction is reused.
+ */
+export type AuthorisedRunner = <T>(tenantId: string, purpose: AuthorityPurpose,
+  operation: (client: PoolClient) => Promise<T>) => Promise<T>;
+
+export function authorisedRunner(pool: Pool, identity: VerifiedIdentity): AuthorisedRunner {
+  return (tenantId, purpose, operation) => withBoundTransaction(pool, identity, tenantId, purpose, operation);
 }

@@ -3,9 +3,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
 import { createDatabasePool } from '../storage/database.js';
 import { migrateDatabase } from '../storage/migrations.js';
-import type { TenantQueryable } from '../security/tool-approval-store.js';
+import { authorisedRunner, type VerifiedIdentity } from '../auth/authority-session.js';
 import { createDurableStore } from './durable-store.js';
 import { runDurableAttempt } from './durable-driver.js';
+import { provisionWorkflowMember } from './workflow-test-authority.js';
 
 // Real PostgreSQL checks for: worker clock skew (lease and retry times come from the database), a reproducible
 // cancellation race (the case that was previously found by code inspection), concurrent claims, and lost-attempt recovery.
@@ -19,23 +20,9 @@ const tenant = randomUUID();
 const policy = { maxAttempts: 3, baseDelayMs: 1000, maxDelayMs: 4000 };
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-const runTenant = async <T>(tenantId: string, operation: (client: TenantQueryable) => Promise<T>): Promise<T> => {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query("SELECT set_config('aegis.tenant_id', $1, true)", [tenantId]);
-    const result = await operation(client as unknown as TenantQueryable);
-    await client.query('COMMIT');
-    return result;
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
-    throw error;
-  } finally {
-    client.release();
-  }
-};
+let starter: VerifiedIdentity;
+let store: ReturnType<typeof createDurableStore>;
 
-const store = createDurableStore(runTenant);
 /** A worker whose own clock is offset by `skewMs` from real time. Lease and retry times still come from the database. */
 function worker(executionId: string, owner: string, skewMs: number, step: () => Promise<void>, nowRef = { skew: skewMs }) {
   return {
@@ -48,11 +35,24 @@ function worker(executionId: string, owner: string, skewMs: number, step: () => 
 beforeAll(async () => {
   await migrateDatabase(adminUrl, process.env.DATABASE_APP_PASSWORD ?? '', process.env.DATABASE_INGEST_PASSWORD ?? '');
   await admin.query("INSERT INTO aegis.tenants (id, name) VALUES ($1, 'Synthetic North')", [tenant]);
+  // One member starts and drives every execution in this file: the database lets only the starter drive or cancel it.
+  starter = await provisionWorkflowMember(admin, tenant, 'reader', 'clock-race-starter');
+  store = createDurableStore(authorisedRunner(pool, starter));
 });
 
 afterAll(async () => {
   await Promise.all([pool.end(), admin.end()]);
 });
+
+/** A concurrent legal move: claims the execution and starts an attempt, releasing the lease, so the version advances. */
+async function moveExecution(executionId: string): Promise<void> {
+  const now = await store.databaseNow(tenant);
+  const leaseExpiresAt = new Date(now.getTime() + 5000);
+  const claimed = await store.claim(executionId, tenant, 'racer', now, leaseExpiresAt);
+  if (!claimed) throw new Error('test setup: the racing writer could not claim the execution');
+  await store.transition({ executionId, tenantId: tenant, owner: 'racer', expectedVersion: claimed.version, state: 'running', attempts: 1,
+    nextAttemptAt: null, lastErrorClass: null, keepLease: false, leaseExpiresAt, now });
+}
 
 describe('worker clock skew does not change lease or retry decisions', () => {
   it('a worker whose clock is a day ahead still completes its own attempt', async () => {
@@ -89,28 +89,21 @@ describe('worker clock skew does not change lease or retry decisions', () => {
 describe('the cancellation race that was previously found by inspection', () => {
   it('records the request when another writer moves the execution between the read and the write', async () => {
     const { executionId } = await store.createExecution(tenant, `race-${randomUUID()}`, 3);
-    // The hook runs after the cancellation has read the row and before it writes. The concurrent writer bumps the version,
-    // so the conditional cancel matches no row. Before the fix, the request was then silently dropped.
-    const racing = createDurableStore(runTenant, {
-      afterCancelRead: async () => {
-        await admin.query('UPDATE aegis.workflow_executions SET version = version + 1 WHERE execution_id = $1', [executionId]);
-      },
-    });
-    expect(await racing.requestCancel(executionId, tenant, new Date(), 'operator-a', 'customer withdrew')).toBe('cancel_requested');
+    // The hook runs after the cancellation has read the row and before it writes. The concurrent writer (the same starter, in its own
+    // transaction) moves the execution and bumps the version, so the conditional cancel matches no row. Before the fix, the request was
+    // then silently dropped. The database accepts only a legal move, so the writer claims and starts an attempt rather than editing a row.
+    const racing = createDurableStore(authorisedRunner(pool, starter), { afterCancelRead: () => moveExecution(executionId) });
+    expect(await racing.requestCancel(executionId, tenant, await store.databaseNow(tenant), starter.subject, 'customer withdrew')).toBe('cancel_requested');
     const loaded = await store.load(executionId, tenant);
     expect(loaded?.execution.cancelRequested).toBe(true);
-    expect(loaded?.execution.cancelRequestedBy).toBe('operator-a');
+    expect(loaded?.execution.cancelRequestedBy).toBe(starter.subject);
     expect(loaded?.execution.cancelReason).toBe('customer withdrew');
   });
 
   it('a driver honours a request that arrived through that race, instead of running the step', async () => {
     const { executionId } = await store.createExecution(tenant, `race-driver-${randomUUID()}`, 3);
-    const racing = createDurableStore(runTenant, {
-      afterCancelRead: async () => {
-        await admin.query('UPDATE aegis.workflow_executions SET version = version + 1 WHERE execution_id = $1', [executionId]);
-      },
-    });
-    await racing.requestCancel(executionId, tenant, new Date(), 'operator-a', 'customer withdrew');
+    const racing = createDurableStore(authorisedRunner(pool, starter), { afterCancelRead: () => moveExecution(executionId) });
+    await racing.requestCancel(executionId, tenant, await store.databaseNow(tenant), starter.subject, 'customer withdrew');
     let steps = 0;
     const outcome = await runDurableAttempt({ ...worker(executionId, 'w', 0, async () => { steps += 1; }) });
     expect(outcome).toEqual({ status: 'cancelled', reason: 'requested' });

@@ -36,7 +36,8 @@ describe('identity boundary: the gateway accepts only contexts from authenticate
   });
 
   it('denies a context assembled by hand, even when it looks complete', async () => {
-    const forged: RequestContext = { tenantId: 'tenant-a', userId: 'someone-else', userScopes: ['read:cases'], agentId: 'triage-agent', requestedBy: 'someone-else', now };
+    const forged: RequestContext = { tenantId: 'tenant-a', userId: 'someone-else', userScopes: ['read:cases'], agentId: 'triage-agent', requestedBy: 'someone-else', now,
+      identity: { issuer: 'https://issuer.example.test/', subject: 'someone-else', scopes: new Set(['read:cases']), expiresAt: 4102444800 } };
     const decision = await gateway().authorise(call, forged);
     expect(decision).toMatchObject({ allowed: false, reasons: ['unverified_context'] });
     expect(decision.runId).toBeUndefined();

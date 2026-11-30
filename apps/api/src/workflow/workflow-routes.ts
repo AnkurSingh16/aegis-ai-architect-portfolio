@@ -1,11 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import type { Pool, PoolClient } from 'pg';
+import type { Pool } from 'pg';
 import { createDefaultToolDispatcher } from '../agents/default-tools.js';
 import { syntheticCases } from '../contracts/triage.js';
-import { createPostgresApprovalStore, type TenantQueryable } from '../security/tool-approval-store.js';
+import { createPostgresApprovalStore } from '../security/tool-approval-store.js';
 import { AuthorizationError, requireScope, type VerifiedPrincipal, type VerifyToken } from '../auth/token.js';
 import { withAuthenticatedTransaction } from '../auth/transaction.js';
-import { createDurableStore } from './durable-store.js';
+import { authorisedRunner } from '../auth/authority-session.js';
+import { createDurableStore, IdempotencyConflictError } from './durable-store.js';
 import { runTriageWorkflow } from './triage-workflow.js';
 import { parseTraceparent } from './trace-context.js';
 import { createPostgresRateLimiter } from '../security/postgres-rate-limiter.js';
@@ -21,25 +23,6 @@ const DEFAULT_DEAD_LETTER_LIMIT = 20;
 
 /** A caller-supplied correlation id is echoed and logged only if it is short and printable. Anything else is replaced. */
 const CORRELATION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
-
-/** Runs one operation in its own transaction with the tenant set for row-level security. */
-function tenantRunner(pool: Pool) {
-  return async <T>(tenantId: string, operation: (client: TenantQueryable) => Promise<T>): Promise<T> => {
-    const client: PoolClient = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query("SELECT set_config('aegis.tenant_id', $1, true)", [tenantId]);
-      const result = await operation(client as unknown as TenantQueryable);
-      await client.query('COMMIT');
-      return result;
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    } finally {
-      client.release();
-    }
-  };
-}
 
 interface TriageBody { caseId: (typeof syntheticCases)[number]['id'] }
 interface TenantParams { tenantId: string }
@@ -67,11 +50,11 @@ export async function registerProtectedWorkflowRoutes(app: FastifyInstance, pool
   const metrics = deps.metrics ?? createWorkflowMetrics();
   const principals = new WeakMap<FastifyRequest, VerifiedPrincipal>();
   const correlations = new WeakMap<FastifyRequest, string>();
-  const runTenant = tenantRunner(pool);
-  const store = createDurableStore(runTenant);
-  // Shared across API instances (PostgreSQL). Values are provisional development choices, not production-calibrated.
-  const dispatcher = createDefaultToolDispatcher(createPostgresApprovalStore(runTenant),
-    createPostgresRateLimiter(runTenant, { capacity: 60, refillPerSecond: 20 }));
+  // Shared across API instances (PostgreSQL). Each call carries the verified identity; the database derives authority from it.
+  // Bucket capacity and refill are owner-controlled database configuration (migration 033), not values set here.
+  const dispatcher = createDefaultToolDispatcher(createPostgresApprovalStore(pool), createPostgresRateLimiter(pool));
+  /** A store bound to one verified identity: every transaction it opens is authorised for that identity alone. */
+  const storeFor = (principal: VerifiedPrincipal) => createDurableStore(authorisedRunner(pool, principal));
 
   /** Authenticates, checks the scope and checks membership for the tenant in the path. Throws AuthorizationError otherwise. */
   async function authorise(request: FastifyRequest, tenantId: string, permission: 'read:cases' | 'write:cases' = 'read:cases'): Promise<VerifiedPrincipal> {
@@ -93,6 +76,10 @@ export async function registerProtectedWorkflowRoutes(app: FastifyInstance, pool
   });
 
   app.setErrorHandler((error, request, reply) => {
+    if (error instanceof IdempotencyConflictError) {
+      console.info(JSON.stringify({ event: 'workflow_request', requestId: request.id, correlationId: correlations.get(request), outcome: 'conflict' }));
+      return reply.code(409).send({ error: 'Idempotency-Key is already in use.' });
+    }
     const status = error instanceof AuthorizationError ? error.status
       : typeof error === 'object' && error !== null && 'statusCode' in error && (error as { statusCode?: number }).statusCode === 400 ? 400
       : 503;
@@ -117,6 +104,7 @@ export async function registerProtectedWorkflowRoutes(app: FastifyInstance, pool
     const principal = await authorise(request, tenantId);
 
     const idempotencyKey = String(request.headers['idempotency-key']).toLowerCase();
+    const store = storeFor(principal);
     const incomingTrace = parseTraceparent(request.headers.traceparent as string | undefined);
     const spanTraceId = newTraceId(incomingTrace);
     const spanStart = Date.now();
@@ -124,7 +112,7 @@ export async function registerProtectedWorkflowRoutes(app: FastifyInstance, pool
       store, dispatcher, tenantId, idempotencyKey,
       args: { caseId: request.body.caseId },
       principal,
-      owner: `api-${request.id}`,
+      owner: randomUUID(),
       correlationId: correlations.get(request),
       traceId: incomingTrace,
       metrics,
@@ -165,7 +153,7 @@ export async function registerProtectedWorkflowRoutes(app: FastifyInstance, pool
   }, async (request, reply) => {
     const { tenantId, executionId } = request.params;
     await authorise(request, tenantId);
-    const found = await store.load(executionId, tenantId);
+    const found = await storeFor(principals.get(request)!).load(executionId, tenantId);
     if (!found) {
       console.info(JSON.stringify({ event: 'workflow_request', route: 'execution_status', requestId: request.id, correlationId: correlations.get(request), outcome: 'not_found' }));
       return reply.code(404).send({ error: 'Execution not found.' });
@@ -196,8 +184,8 @@ export async function registerProtectedWorkflowRoutes(app: FastifyInstance, pool
     },
   }, async (request, reply) => {
     const tenantId = request.params.tenantId;
-    await authorise(request, tenantId);
-    const rows = await store.listDeadLetters(tenantId, request.query.limit ?? DEFAULT_DEAD_LETTER_LIMIT);
+    const principal = await authorise(request, tenantId);
+    const rows = await storeFor(principal).listDeadLetters(tenantId, request.query.limit ?? DEFAULT_DEAD_LETTER_LIMIT);
     console.info(JSON.stringify({ event: 'workflow_request', route: 'dead_letters', requestId: request.id, correlationId: correlations.get(request), outcome: 'success', count: rows.length }));
     return reply.send({
       items: rows.map((row) => ({
@@ -224,15 +212,21 @@ export async function registerProtectedWorkflowRoutes(app: FastifyInstance, pool
   }, async (request, reply) => {
     const { tenantId, executionId } = request.params;
     const principal = await authorise(request, tenantId, 'write:cases');
+    const store = storeFor(principal);
     const outcome = await store.requeue(executionId, tenantId, principal.subject, request.body.reason, new Date());
     console.info(JSON.stringify({
       event: 'workflow_request', route: 'dead_letter_requeue', requestId: request.id, correlationId: correlations.get(request),
       outcome: outcome.outcome, executionId,
     }));
     if (outcome.outcome === 'not_found') return reply.code(404).send({ error: 'Execution not found.' });
+    if (outcome.outcome === 'not_recoverable') {
+      // Recovery never assigns the execution to the operator and never mints the initiator's identity. Fail closed with a clear outcome.
+      return reply.code(409).send({ error: 'This execution cannot be recovered: its initiating principal is no longer a tenant member, or it has no recorded initiator.' });
+    }
     if (outcome.outcome === 'not_failed') {
       return reply.code(409).send({ error: 'Only a failed execution without a cancellation request can be requeued.' });
     }
-    return reply.send({ executionId, state: 'retry_wait', version: outcome.version, attempts: outcome.attempts });
+    // The retry runs only when the initiating principal re-submits the same Idempotency-Key. The operator cannot drive it.
+    return reply.send({ executionId, state: 'retry_wait', version: outcome.version, attempts: outcome.attempts, resumeBy: 'initiating_principal' });
   });
 }

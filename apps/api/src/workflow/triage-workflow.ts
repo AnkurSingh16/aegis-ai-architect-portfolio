@@ -74,7 +74,7 @@ export async function runTriageWorkflow(input: TriageWorkflowInput): Promise<Tri
       const result: DispatchResult = await input.dispatcher.dispatch(
         { toolName: 'case.triage', arguments: input.args },
         verifiedRequestContext(input.principal, {
-          tenantId: input.tenantId, agentId: 'triage-agent',
+          tenantId: input.tenantId, agentId: 'triage-agent', executionId,
           now: input.databaseTime ? await input.databaseTime(input.tenantId) : input.clock(),
         }),
       );
