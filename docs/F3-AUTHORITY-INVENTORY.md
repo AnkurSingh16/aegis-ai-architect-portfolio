@@ -146,3 +146,10 @@ to PUBLIC; `decode_fields` has no PUBLIC execution (027, reinforced by 031). A f
 | Orchestrator, triage, retrieval, reviewer and operator policies on agent tables | Open (F4). | Later step |
 | Ingestion login (`aegis_ingest`) | Open (F7). | Later step |
 | Fixture role (`aegis_fixture`) | Open (F2). | Later step |
+
+## B1.5 qualification pointer
+
+Application workflow, approval and rate-limit authority is qualified on `cadec797d98d1d70af4e5ef5363aa262c9ee11b7` (CI run 46359804680,
+job 141652170755, success). The purpose matrix, the migration history 033–036, the residual limitations and the catalogue are in
+`docs/F3-B1-5-ENFORCEMENT.md`. The `workflow_*`, `tool_approvals` and `rate_limit_buckets` rows of "Post-B1.4 status" are superseded by that
+record. The orchestrator, ingestion and fixture rows stay open.
