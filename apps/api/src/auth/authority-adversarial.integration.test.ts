@@ -259,6 +259,57 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
   });
 });
 
+describe('B1.6 effective privilege catalogue (runtime role attributes, membership, definers, policies)', () => {
+  it('the runtime login has no superuser, RLS bypass, role or database creation attributes', async () => {
+    const attrs = await rawTxn(app, async (client) => (await client.query<{ rolsuper: boolean; rolbypassrls: boolean; rolcreaterole: boolean;
+      rolcreatedb: boolean; rolreplication: boolean }>(
+      'SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication FROM pg_roles WHERE rolname = current_user')).rows);
+    expect(attrs).toHaveLength(1);
+    expect(attrs[0]).toEqual({ rolsuper: false, rolbypassrls: false, rolcreaterole: false, rolcreatedb: false, rolreplication: false });
+  });
+
+  it('the runtime login is not a member of any other role (no inherited workload authority)', async () => {
+    const memberships = await rawTxn(app, async (client) => (await client.query<{ role: string }>(
+      `SELECT r.rolname AS role FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid
+       JOIN pg_roles u ON u.oid = m.member WHERE u.rolname = current_user`)).rows);
+    expect(memberships).toEqual([]);
+  });
+
+  it('every SECURITY DEFINER function in aegis_authority is owned by the owner role with a pinned search_path (positive control: some exist)', async () => {
+    const all = await admin.query<{ proname: string; owner: string; cfg: string[] | null }>(`
+      SELECT p.proname, pg_get_userbyid(p.proowner) AS owner, p.proconfig AS cfg
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'aegis_authority' AND p.prosecdef`);
+    expect(all.rows.length).toBeGreaterThan(0);
+    const unpinned = all.rows.filter((row) => row.owner !== 'aegis_authority_owner'
+      || !(row.cfg ?? []).some((entry) => entry.startsWith('search_path=')));
+    expect(unpinned.map((row) => row.proname)).toEqual([]);
+  });
+
+  it('no schema-creation privilege on the database or the public schema for the runtime login', async () => {
+    const create = await rawTxn(app, async (client) => (await client.query<{ c: boolean }>(
+      "SELECT has_database_privilege(current_user, current_database(), 'CREATE') AS c")).rows[0]!.c);
+    expect(create).toBe(false);
+    const publicCreate = await rawTxn(app, async (client) => (await client.query<{ c: boolean }>(
+      "SELECT has_schema_privilege(current_user, 'public', 'CREATE') AS c")).rows[0]!.c);
+    expect(publicCreate).toBe(false);
+  });
+
+  it('inventory: every row-level policy that reads the raw tenant setting and applies to aegis_app or PUBLIC (open F3 items, see ENGINEERING-CONTINUATION)', async () => {
+    // Catalogue inventory. A policy with no TO clause is recorded under roles {public}. The expected set is the open inventory from the
+    // migrations (009, 016, 017, 018). Any change in this set must be reviewed and this list updated with evidence.
+    const rows = await admin.query<{ tablename: string; policyname: string; roles: string[] }>(`
+      SELECT tablename, policyname, roles FROM pg_policies
+      WHERE schemaname = 'aegis' AND (coalesce(qual, '') LIKE '%aegis.tenant_id%' OR coalesce(with_check, '') LIKE '%aegis.tenant_id%')
+        AND (roles @> ARRAY['aegis_app']::name[] OR roles @> ARRAY['public']::name[])
+      ORDER BY tablename, policyname`);
+    const found = rows.rows.map((row) => `${row.tablename}.${row.policyname}`);
+    expect(found.length).toBeGreaterThan(0);
+    expect(found).toEqual(expect.arrayContaining(['chunk_embeddings.chunk_embedding_tenant_read']));
+    expect(found).toEqual(expect.arrayContaining(['agent_outbox.agent_outbox_tenant_read']));
+  });
+});
+
 describe('B1.6 effective privilege checks (runtime login, catalogue and direct access)', () => {
   it('aegis_app cannot read the signing key table (positive control: the owner can)', async () => {
     expect(await adminCount('SELECT 1 FROM aegis_authority.keys')).toBeGreaterThanOrEqual(1);
