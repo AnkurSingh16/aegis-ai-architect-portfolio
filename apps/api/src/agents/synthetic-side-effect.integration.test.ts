@@ -53,12 +53,13 @@ const auth = await createTestAuthentication();
 let requester: VerifiedPrincipal;
 let reviewer: VerifiedPrincipal;
 let executionId: string;
+let liveToken: string | undefined;
 const requesterStore = () => createDurableStore(authorisedRunner(pool, requester));
 /** Time comes from the database: approval expiry is judged by it, so a simulated clock would already be in the past. */
 const dbNow = (tenantId: string) => requesterStore().databaseNow(tenantId);
 
 const context = async (tenantId: string, now: Date): Promise<RequestContext> =>
-  verifiedRequestContext(requester, { tenantId, agentId: 'synthetic-writer', now, executionId });
+  verifiedRequestContext(requester, { tenantId, agentId: 'synthetic-writer', now, executionId, leaseToken: liveToken });
 
 async function request(note: string, tenantId = tenantA, approvalId?: string) {
   return dispatcher.dispatch({ toolName: TOOL, arguments: { note }, ...(approvalId ? { approvalId } : {}) }, await context(tenantId, await dbNow(tenantId)));
@@ -66,7 +67,8 @@ async function request(note: string, tenantId = tenantA, approvalId?: string) {
 
 async function approvalFor(note: string, tenantId = tenantA, lifetimeMs = LIFETIME_MS): Promise<string> {
   const expiresAt = new Date((await dbNow(tenantId)).getTime() + lifetimeMs);
-  return approvals.create({ tenantId, executionId, toolName: TOOL, actionDigest: actionDigest(tenantId, TOOL, { note }), identity: requester, expiresAt });
+  return approvals.create({ tenantId, executionId, toolName: TOOL, actionDigest: actionDigest(tenantId, TOOL, { note }), identity: requester, expiresAt,
+    leaseToken: liveToken ?? '' });
 }
 
 beforeAll(async () => {
@@ -82,11 +84,13 @@ beforeAll(async () => {
   const executions = requesterStore();
   executionId = (await executions.createExecution(tenantA, `synthetic-${randomUUID()}`, 3)).executionId;
   const now = await executions.databaseNow(tenantA);
-  const leaseExpiresAt = new Date(now.getTime() + 10 * 60_000);
+  const leaseExpiresAt = new Date(now.getTime() + 4 * 60_000);
   const claimed = await executions.claim(executionId, tenantA, 'synthetic-worker', now, leaseExpiresAt);
   if (!claimed) throw new Error('test setup: execution was not claimable');
   await executions.transition({ executionId, tenantId: tenantA, owner: 'synthetic-worker', expectedVersion: claimed.version, state: 'running',
     attempts: 1, nextAttemptAt: null, lastErrorClass: null, keepLease: true, leaseExpiresAt, now });
+  // The attempt's capability: the approval operations require it (migration 035). Held in memory by the store that claimed it.
+  liveToken = executions.leaseCapability(executionId, 'synthetic-worker');
 });
 
 afterAll(async () => {

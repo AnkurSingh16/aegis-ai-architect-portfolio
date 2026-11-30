@@ -41,9 +41,9 @@ export async function verifyRuntimeRole(pool: Pool): Promise<void> {
       AND NOT EXISTS (SELECT 1 FROM unnest(ARRAY[
           'aegis_authority.workflow_create_execution(text,integer,text)',
           'aegis_authority.workflow_claim(uuid,text,integer)',
-          'aegis_authority.approval_request(uuid,text,text,timestamptz)',
+          'aegis_authority.approval_request(uuid,text,text,timestamptz,text)',
           'aegis_authority.approval_decide(uuid,text)',
-          'aegis_authority.approval_consume(uuid,uuid,text,text)',
+          'aegis_authority.approval_consume(uuid,uuid,text,text,text)',
           'aegis_authority.take_rate_token(text)',
           'aegis_authority.workflow_recoverable(uuid)']) AS sig(s)
         CROSS JOIN LATERAL (SELECT to_regprocedure(sig.s) AS oid) r
@@ -59,6 +59,10 @@ export async function verifyRuntimeRole(pool: Pool): Promise<void> {
       AND NOT has_function_privilege(current_user, 'aegis.workflow_execution_guard()', 'EXECUTE')
       AND has_function_privilege(current_user, 'aegis_authority.workflow_recoverable(uuid)', 'EXECUTE')
       AND NOT has_function_privilege(current_user, 'aegis.workflow_execution_guard()', 'EXECUTE')
+      -- Migration 035: the lease-liveness check is an internal definer helper, not a runtime operation.
+      AND NOT has_function_privilege(current_user, 'aegis_authority.approval_lease_live(uuid,uuid,text,text)', 'EXECUTE')
+      AND NOT EXISTS (SELECT 1 FROM pg_proc p WHERE p.proname = 'approval_request' AND p.pronargs = 4)
+      AND NOT EXISTS (SELECT 1 FROM pg_proc p WHERE p.proname = 'approval_consume' AND p.pronargs = 4)
       AND NOT EXISTS (SELECT 1 FROM expected_tables e WHERE NOT EXISTS
         (SELECT 1 FROM aegis_tables t WHERE t.relname = e.name))
       AND NOT EXISTS (SELECT 1 FROM aegis_tables t WHERE NOT EXISTS

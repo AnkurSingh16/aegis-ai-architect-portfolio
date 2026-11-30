@@ -37,9 +37,13 @@ function gateway(store = makeStore()): ToolGateway {
 
 const auth = await createTestAuthentication();
 const EXECUTION = '44444444-4444-4444-8444-444444444444';
+/** The current attempt's capability in these unit tests (the fake store checks the binding, not the digest). */
+const LEASE_TOKEN = 'unit-lease-capability';
+
 const ctx = async (overrides: Partial<RequestContext> = {}): Promise<RequestContext> => verifiedRequestContext(
   await auth.principal(overrides.userId ?? 'user-1', overrides.userScopes ?? ['cases:read', 'cases:write']),
-  { tenantId: overrides.tenantId ?? 'tenant-a', agentId: overrides.agentId ?? 'triage-agent', now: overrides.now ?? NOW, executionId: overrides.executionId ?? EXECUTION },
+  { tenantId: overrides.tenantId ?? 'tenant-a', agentId: overrides.agentId ?? 'triage-agent', now: overrides.now ?? NOW, executionId: overrides.executionId ?? EXECUTION,
+    leaseToken: LEASE_TOKEN },
 );
 
 const closeArgs = { caseId: 'CASE-1' };
@@ -156,7 +160,7 @@ describe('tool policy gateway: adversarial denials', () => {
   it('fails closed when an approval cannot be consumed', async () => {
     const store = makeStore([approval()]);
     await store.consume({ approvalId: 'apr-1', tenantId: 'tenant-a', executionId: EXECUTION, toolName: 'case.close',
-      actionDigest: actionDigest('tenant-a', 'case.close', closeArgs), identity: (await ctx()).identity }); // pre-consumed by someone else
+      actionDigest: actionDigest('tenant-a', 'case.close', closeArgs), identity: (await ctx()).identity, leaseToken: LEASE_TOKEN }); // pre-consumed by someone else
     const decision = await authorise(gateway(store), { toolName: 'case.close', arguments: closeArgs, approvalId: 'apr-1' }, await ctx());
     expect(decision.allowed).toBe(false);
     expect(decision.runId).toBeUndefined();

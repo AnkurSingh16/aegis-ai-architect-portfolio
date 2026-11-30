@@ -26,6 +26,9 @@ let reviewerB: VerifiedIdentity;
 const store = createPostgresApprovalStore(pool);
 const requesterExecutions = () => createDurableStore(authorisedRunner(pool, requester));
 
+/** The capability of each running attempt, by execution (migration 035: approval operations require the live attempt's capability). */
+const liveTokens = new Map<string, string>();
+
 /** A running execution started by the requester, with a valid database-time lease. */
 async function runningExecution(): Promise<string> {
   const executions = requesterExecutions();
@@ -36,6 +39,7 @@ async function runningExecution(): Promise<string> {
   if (!claimed) throw new Error('test setup: execution was not claimable');
   await executions.transition({ executionId, tenantId: tenantA, owner: 'approval-worker', expectedVersion: claimed.version, state: 'running',
     attempts: 1, nextAttemptAt: null, lastErrorClass: null, keepLease: true, leaseExpiresAt, now });
+  liveTokens.set(executionId, executions.leaseCapability(executionId, 'approval-worker') ?? '');
   return executionId;
 }
 
@@ -45,11 +49,13 @@ async function expiryIn(ms: number): Promise<Date> {
 }
 
 async function request(executionId: string, digest: string, ttlMs = 60_000): Promise<string> {
-  return store.create({ tenantId: tenantA, executionId, toolName: 'case.close', actionDigest: digest, identity: requester, expiresAt: await expiryIn(ttlMs) });
+  return store.create({ tenantId: tenantA, executionId, toolName: 'case.close', actionDigest: digest, identity: requester, expiresAt: await expiryIn(ttlMs),
+    leaseToken: liveTokens.get(executionId) ?? '' });
 }
 
 const consumption = (approvalId: string, executionId: string, digest: string) =>
-  ({ approvalId, tenantId: tenantA, executionId, toolName: 'case.close', actionDigest: digest, identity: requester });
+  ({ approvalId, tenantId: tenantA, executionId, toolName: 'case.close', actionDigest: digest, identity: requester,
+    leaseToken: liveTokens.get(executionId) ?? '' });
 
 beforeAll(async () => {
   await admin.query("INSERT INTO aegis.tenants (id, name) VALUES ($1, 'Synthetic North'), ($2, 'Synthetic South')", [tenantA, tenantB]);
@@ -97,7 +103,8 @@ describe('tool approvals in real PostgreSQL', () => {
 
   it('refuses an approval lifetime that is already past or longer than one hour by the database clock', async () => {
     const executionId = await runningExecution();
-    const base = { tenantId: tenantA, executionId, toolName: 'case.close', actionDigest: 'a'.repeat(64), identity: requester };
+    const base = { tenantId: tenantA, executionId, toolName: 'case.close', actionDigest: 'a'.repeat(64), identity: requester,
+      leaseToken: liveTokens.get(executionId) ?? '' };
     // A simulated clock in the past is in the past for the database too.
     await expect(store.create({ ...base, expiresAt: new Date(Date.UTC(2026, 10, 19, 10, 0, 0)) })).rejects.toMatchObject({ code: '42501' });
     await expect(store.create({ ...base, expiresAt: await expiryIn(2 * 3_600_000) })).rejects.toMatchObject({ code: '42501' });

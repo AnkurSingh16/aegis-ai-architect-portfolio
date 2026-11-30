@@ -72,6 +72,10 @@ async function seedHistorical(sql: string, params: unknown[]): Promise<void> {
   }
 }
 
+/** The capability of each running attempt, by execution. Held in the test process only, as the store holds it. */
+const attemptTokens = new Map<string, string>();
+const tokenOf = (executionId: string): string => attemptTokens.get(executionId) ?? '';
+
 /** Drives one execution to 'running' as the starter, with a valid lease. Returns the claimed row and the database clock used. */
 async function startRunning(store: ReturnType<typeof createDurableStore>, executionId: string, tenantId: string, owner: string): Promise<ExecutionRow> {
   const now = await store.databaseNow(tenantId);
@@ -80,6 +84,7 @@ async function startRunning(store: ReturnType<typeof createDurableStore>, execut
   if (!claimed) throw new Error('test setup: execution was not claimable');
   await store.transition({ executionId, tenantId, owner, expectedVersion: claimed.version, state: 'running', attempts: 1, nextAttemptAt: null,
     lastErrorClass: null, keepLease: true, leaseExpiresAt, now });
+  attemptTokens.set(executionId, store.leaseCapability(executionId, owner) ?? '');
   return { ...claimed, version: claimed.version + 1, attempts: 1, state: 'running' };
 }
 
@@ -320,7 +325,7 @@ describe('B1.5: tool approvals are bound to execution, requester, tool, digest, 
 
   async function requestFor(executionId: string, digest = DIGEST, toolName = 'case.close') {
     const approvalId = await approvals().create({
-      tenantId: north.tenantId, executionId, toolName, actionDigest: digest, identity: fixture.starter,
+      tenantId: north.tenantId, executionId, toolName, actionDigest: digest, identity: fixture.starter, leaseToken: tokenOf(executionId),
       expiresAt: new Date(Date.now() + 1000 * 60 * 30),
     });
     return approvalId;
@@ -337,7 +342,7 @@ describe('B1.5: tool approvals are bound to execution, requester, tool, digest, 
     const store = createDurableStore(authorisedRunner(app, requester));
     const executionId = await newExecution(store);
     await startRunning(store, executionId, north.tenantId, 'twin-driver');
-    const approvalId = await approvals().create({ tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: 'd'.repeat(64),
+    const approvalId = await approvals().create({ tenantId: north.tenantId, executionId, leaseToken: tokenOf(executionId), toolName: 'case.close', actionDigest: 'd'.repeat(64),
       identity: requester, expiresAt: new Date(Date.now() + 60_000 * 30) });
     expect(await approvals().approve(approvalId, north.tenantId, decider)).toBe(true);
     const row = (await admin.query<{ requested_by_ref: string; decided_by_ref: string }>(
@@ -365,7 +370,8 @@ describe('B1.5: tool approvals are bound to execution, requester, tool, digest, 
     await startRunning(starterStore(), executionId, north.tenantId, 'approver-2');
     const approvalId = await requestFor(executionId);
     expect(await approvals().approve(approvalId, north.tenantId, fixture.approver)).toBe(true);
-    const base = { approvalId, tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DIGEST, identity: fixture.starter };
+    const base = { approvalId, tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DIGEST, identity: fixture.starter,
+      leaseToken: tokenOf(executionId) };
     expect(await approvals().consume({ ...base, toolName: 'case.delete' })).toBe(false);
     expect(await approvals().consume({ ...base, actionDigest: 'c'.repeat(64) })).toBe(false);
     expect(await approvals().consume({ ...base, identity: fixture.other })).toBe(false);
@@ -382,9 +388,9 @@ describe('B1.5: tool approvals are bound to execution, requester, tool, digest, 
     await startRunning(starterStore(), second, north.tenantId, 'approver-4');
     const approvalId = await requestFor(first);
     expect(await approvals().approve(approvalId, north.tenantId, fixture.approver)).toBe(true);
-    expect(await approvals().consume({ approvalId, tenantId: north.tenantId, executionId: second, toolName: 'case.close', actionDigest: DIGEST,
+    expect(await approvals().consume({ approvalId, tenantId: north.tenantId, executionId: second, leaseToken: tokenOf(second), toolName: 'case.close', actionDigest: DIGEST,
       identity: fixture.starter })).toBe(false);
-    expect(await approvals().consume({ approvalId, tenantId: north.tenantId, executionId: first, toolName: 'case.close', actionDigest: DIGEST,
+    expect(await approvals().consume({ approvalId, tenantId: north.tenantId, executionId: first, leaseToken: tokenOf(first), toolName: 'case.close', actionDigest: DIGEST,
       identity: fixture.starter })).toBe(true);
   });
 
@@ -392,21 +398,21 @@ describe('B1.5: tool approvals are bound to execution, requester, tool, digest, 
     const executionId = await newExecution();
     await startRunning(starterStore(), executionId, north.tenantId, 'approver-5');
     const now = await starterStore().databaseNow(north.tenantId);
-    const approvalId = await approvals().create({ tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DIGEST,
+    const approvalId = await approvals().create({ tenantId: north.tenantId, executionId, leaseToken: tokenOf(executionId), toolName: 'case.close', actionDigest: DIGEST,
       identity: fixture.starter, expiresAt: new Date(now.getTime() + 1500) });
     await new Promise((resolve) => setTimeout(resolve, 2000));
     expect(await approvals().approve(approvalId, north.tenantId, fixture.approver)).toBe(false);
-    expect(await approvals().consume({ approvalId, tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DIGEST,
+    expect(await approvals().consume({ approvalId, tenantId: north.tenantId, executionId, leaseToken: tokenOf(executionId), toolName: 'case.close', actionDigest: DIGEST,
       identity: fixture.starter })).toBe(false);
   });
 
   it('the database refuses an approval lifetime beyond one hour, and a request for a foreign or non-running execution', async () => {
     const executionId = await newExecution();
-    await expect(approvals().create({ tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DIGEST,
+    await expect(approvals().create({ tenantId: north.tenantId, executionId, leaseToken: tokenOf(executionId), toolName: 'case.close', actionDigest: DIGEST,
       identity: fixture.starter, expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000) })).rejects.toMatchObject({ code: '42501' });
-    await expect(approvals().create({ tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DIGEST,
+    await expect(approvals().create({ tenantId: north.tenantId, executionId, leaseToken: tokenOf(executionId), toolName: 'case.close', actionDigest: DIGEST,
       identity: fixture.starter, expiresAt: new Date(Date.now() + 60_000) })).rejects.toMatchObject({ code: '42501' });
-    await expect(approvals().create({ tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DIGEST,
+    await expect(approvals().create({ tenantId: north.tenantId, executionId, leaseToken: tokenOf(executionId), toolName: 'case.close', actionDigest: DIGEST,
       identity: fixture.other, expiresAt: new Date(Date.now() + 60_000) })).rejects.toMatchObject({ code: '42501' });
   });
 
@@ -416,7 +422,7 @@ describe('B1.5: tool approvals are bound to execution, requester, tool, digest, 
       VALUES ($1, $2, 'case.close', $3, 'approved', 'legacy-user', 'legacy-approver', now() + interval '1 hour')`, [legacy, north.tenantId, DIGEST]);
     const executionId = await newExecution();
     expect(await approvals().consume({ approvalId: legacy, tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DIGEST,
-      identity: fixture.starter })).toBe(false);
+      identity: fixture.starter, leaseToken: '' })).toBe(false);
     expect((await admin.query<{ status: string }>('SELECT status FROM aegis.tool_approvals WHERE approval_id = $1', [legacy])).rows[0]!.status).toBe('approved');
   });
 
@@ -573,7 +579,7 @@ describe('B1.5 remediation (migration 034): attempt leases, approval mutation an
 
   it('an expired lease is taken over by a new claimant; the stale holder is refused afterwards', async () => {
     const first = starterStore();
-    const { executionId, claimed, owner } = await claimShort(first, 1000);
+    const { executionId, claimed } = await claimShort(first, 1000);
     expect(claimed).not.toBeNull();
     await new Promise((resolve) => setTimeout(resolve, 1300));
     const second = createDurableStore(authorisedRunner(app, fixture.starter));
@@ -581,7 +587,7 @@ describe('B1.5 remediation (migration 034): attempt leases, approval mutation an
     const taken = await second.claim(executionId, north.tenantId, 'successor', later, new Date(later.getTime() + FAR));
     expect(taken).not.toBeNull();
     // The stale holder (its owner value and capability are from the expired lease) cannot advance the attempt.
-    await expect(first.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: 0, state: 'running', attempts: 1,
+    await expect(first.transition({ executionId, tenantId: north.tenantId, owner: 'successor', expectedVersion: 0, state: 'running', attempts: 1,
       nextAttemptAt: null, lastErrorClass: null, keepLease: true, leaseExpiresAt: new Date(later.getTime() + FAR), now: later }))
       .rejects.toMatchObject({ code: '42501' });
     expect(await stateOf(executionId)).toMatchObject({ lease_owner: 'successor' });
@@ -626,7 +632,7 @@ describe('B1.5 remediation (migration 034): attempt leases, approval mutation an
     const store = starterStore();
     const executionId = await newExecution(store);
     const running = await startRunning(store, executionId, north.tenantId, 'await-1');
-    const approvalId = await approvals().create({ tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DIGEST,
+    const approvalId = await approvals().create({ tenantId: north.tenantId, executionId, leaseToken: tokenOf(executionId), toolName: 'case.close', actionDigest: DIGEST,
       identity: fixture.starter, expiresAt: new Date(Date.now() + 30 * 60_000) });
     const now = await store.databaseNow(north.tenantId);
     await store.transition({ executionId, tenantId: north.tenantId, owner: 'await-1', expectedVersion: running.version, state: 'awaiting_approval',
@@ -641,7 +647,7 @@ describe('B1.5 remediation (migration 034): attempt leases, approval mutation an
     const store = starterStore();
     const executionId = await newExecution(store);
     const running = await startRunning(store, executionId, north.tenantId, 'await-2');
-    const approvalId = await approvals().create({ tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DIGEST,
+    const approvalId = await approvals().create({ tenantId: north.tenantId, executionId, leaseToken: tokenOf(executionId), toolName: 'case.close', actionDigest: DIGEST,
       identity: fixture.starter, expiresAt: new Date(Date.now() + 30 * 60_000) });
     const now = await store.databaseNow(north.tenantId);
     await store.transition({ executionId, tenantId: north.tenantId, owner: 'await-2', expectedVersion: running.version, state: 'awaiting_approval',
@@ -655,7 +661,7 @@ describe('B1.5 remediation (migration 034): attempt leases, approval mutation an
     const store = starterStore();
     const executionId = await newExecution(store);
     await startRunning(store, executionId, north.tenantId, 'consume-meta');
-    const approvalId = await approvals().create({ tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DIGEST,
+    const approvalId = await approvals().create({ tenantId: north.tenantId, executionId, leaseToken: tokenOf(executionId), toolName: 'case.close', actionDigest: DIGEST,
       identity: fixture.starter, expiresAt: new Date(Date.now() + 30 * 60_000) });
     expect(await approvals().approve(approvalId, north.tenantId, fixture.approver)).toBe(true);
     // Trigger-level guard: a statement that consumes and rewrites the recorded decider or decision time is refused (superuser bypasses RLS, not triggers).
@@ -672,13 +678,14 @@ describe('B1.5 remediation (migration 034): attempt leases, approval mutation an
     const two = await newExecution(store);
     await startRunning(store, one, north.tenantId, 'reuse-1');
     await startRunning(store, two, north.tenantId, 'reuse-2');
-    const approvalId = await approvals().create({ tenantId: north.tenantId, executionId: one, toolName: 'case.close', actionDigest: DIGEST,
+    const approvalId = await approvals().create({ tenantId: north.tenantId, executionId: one, leaseToken: tokenOf(one), toolName: 'case.close', actionDigest: DIGEST,
       identity: fixture.starter, expiresAt: new Date(Date.now() + 30 * 60_000) });
     expect(await approvals().approve(approvalId, north.tenantId, fixture.approver)).toBe(true);
     const sameKey = { approvalId, tenantId: north.tenantId, toolName: 'case.close', actionDigest: DIGEST, identity: fixture.starter };
-    expect(await approvals().consume({ ...sameKey, executionId: two })).toBe(false);
-    expect(await approvals().consume({ ...sameKey, executionId: one })).toBe(true);
-    expect(await approvals().consume({ ...sameKey, executionId: one })).toBe(false);
+    // Each consumption presents the capability of the execution it names; a capability of another execution is refused.
+    expect(await approvals().consume({ ...sameKey, executionId: two, leaseToken: tokenOf(two) })).toBe(false);
+    expect(await approvals().consume({ ...sameKey, executionId: one, leaseToken: tokenOf(one) })).toBe(true);
+    expect(await approvals().consume({ ...sameKey, executionId: one, leaseToken: tokenOf(one) })).toBe(false);
   });
 
   it('the runtime login has no direct approval or checkpoint writes, and a forged checkpoint names no actor', async () => {
@@ -694,5 +701,225 @@ describe('B1.5 remediation (migration 034): attempt leases, approval mutation an
   it('the lease capability is not readable by the application login', async () => {
     await expect(asPrincipal(fixture.starter, north.tenantId, 'workflow_read', (client) =>
       client.query('SELECT token_digest FROM aegis_authority.workflow_lease_capabilities'))).rejects.toMatchObject({ code: '42501' });
+  });
+});
+
+/** Starts a live attempt (claim, then running) and returns the attempt's capability. The store keeps it in memory, as the driver does. */
+async function runAttempt(store: ReturnType<typeof createDurableStore>, executionId: string, owner: string, leaseMs = FAR): Promise<string> {
+  const now = await store.databaseNow(north.tenantId);
+  const leaseExpiresAt = new Date(now.getTime() + leaseMs);
+  const claimed = await store.claim(executionId, north.tenantId, owner, now, leaseExpiresAt);
+  if (!claimed) throw new Error('test setup: execution was not claimable');
+  await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: claimed.version, state: 'running',
+    attempts: claimed.attempts + 1, nextAttemptAt: null, lastErrorClass: null, keepLease: true, leaseExpiresAt, now });
+  return store.leaseCapability(executionId, owner) ?? '';
+}
+
+const DECIDE_DIGEST = 'f'.repeat(64);
+
+async function requestApproval(executionId: string, token: string): Promise<string> {
+  return approvals().create({ tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DECIDE_DIGEST, identity: fixture.starter,
+    leaseToken: token, expiresAt: new Date(Date.now() + 30 * 60_000) });
+}
+
+const consumeWith = (approvalId: string, executionId: string, token: string) =>
+  approvals().consume({ approvalId, tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DECIDE_DIGEST,
+    identity: fixture.starter, leaseToken: token });
+
+const capabilityCount = async (executionId: string) =>
+  (await admin.query<{ n: number }>('SELECT count(*)::int AS n FROM aegis_authority.workflow_lease_capabilities WHERE execution_id = $1', [executionId])).rows[0]!.n;
+
+describe('B1.5 capability binding, takeover and recovery boundary (migration 035)', () => {
+  it('a consumption without the live attempt capability is denied; a substituted, foreign or empty capability is denied; the live one wins once', async () => {
+    const store = starterStore();
+    const executionId = await newExecution(store);
+    const token = await runAttempt(store, executionId, 'bind-live');
+    const approvalId = await requestApproval(executionId, token);
+    expect(await approvals().approve(approvalId, north.tenantId, fixture.approver)).toBe(true);
+    const other = await newExecution(store);
+    const otherToken = await runAttempt(store, other, 'bind-other');
+    // Denied: no capability, a made-up capability, the capability of another execution of the same principal.
+    expect(await consumeWith(approvalId, executionId, '')).toBe(false);
+    expect(await consumeWith(approvalId, executionId, 'made-up-capability')).toBe(false);
+    expect(await consumeWith(approvalId, executionId, otherToken)).toBe(false);
+    expect((await admin.query<{ status: string }>('SELECT status FROM aegis.tool_approvals WHERE approval_id = $1', [approvalId])).rows[0]!.status)
+      .toBe('approved');
+    // Allowed: the live capability, exactly once.
+    const results = await Promise.all([1, 2, 3].map(() => consumeWith(approvalId, executionId, token)));
+    expect(results.filter(Boolean)).toHaveLength(1);
+  });
+
+  it.each([
+    ['a different owner label', 'label-a', 'label-b'],
+    ['the same owner label', 'worker', 'worker'],
+  ])('an expired lease is taken over with %s: the fresh capability is the only authority, and the approval survives into the new attempt', async (_name, first, second) => {
+    const storeA = starterStore();
+    const executionId = await newExecution(storeA);
+    const tokenA = await runAttempt(storeA, executionId, first, 1000);
+    const approvalId = await requestApproval(executionId, tokenA);
+    expect(await approvals().approve(approvalId, north.tenantId, fixture.approver)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 1300));
+    // The successor reclaims the expired attempt, releases it (lost attempt recovered), then runs again with its own capability.
+    const storeB = createDurableStore(authorisedRunner(app, fixture.starter));
+    const takeoverNow = await storeB.databaseNow(north.tenantId);
+    const lost = await storeB.claim(executionId, north.tenantId, second, takeoverNow, new Date(takeoverNow.getTime() + FAR));
+    expect(lost).not.toBeNull();
+    const tokenB = storeB.leaseCapability(executionId, second) ?? '';
+    expect(tokenB).not.toBe(tokenA);
+    await storeB.transition({ executionId, tenantId: north.tenantId, owner: second, expectedVersion: lost!.version, state: 'retry_wait',
+      attempts: lost!.attempts, nextAttemptAt: takeoverNow, lastErrorClass: 'timeout', keepLease: false, leaseExpiresAt: takeoverNow, now: takeoverNow });
+    const tokenC = await runAttempt(storeB, executionId, `${second}-again`);
+    expect(tokenC).not.toBe(tokenA);
+    // The previous capability has lost its authority; the current one consumes the approval once.
+    expect(await consumeWith(approvalId, executionId, tokenA)).toBe(false);
+    expect(await consumeWith(approvalId, executionId, tokenC)).toBe(true);
+    expect(await consumeWith(approvalId, executionId, tokenC)).toBe(false);
+  });
+
+  it('a stale holder cannot advance the attempt after a takeover, even with its own owner label', async () => {
+    const storeA = starterStore();
+    const executionId = await newExecution(storeA);
+    await runAttempt(storeA, executionId, 'stale-a', 1000);
+    await new Promise((resolve) => setTimeout(resolve, 1300));
+    const storeB = createDurableStore(authorisedRunner(app, fixture.starter));
+    const later = await storeB.databaseNow(north.tenantId);
+    expect(await storeB.claim(executionId, north.tenantId, 'stale-b', later, new Date(later.getTime() + FAR))).not.toBeNull();
+    // Its own old label no longer matches the lease: the store finds no row.
+    await expect(storeA.transition({ executionId, tenantId: north.tenantId, owner: 'stale-a', expectedVersion: 1, state: 'retry_wait', attempts: 1,
+      nextAttemptAt: later, lastErrorClass: 'timeout', keepLease: false, leaseExpiresAt: later, now: later })).rejects.toBeInstanceOf(StaleLeaseError);
+    // The new holder's label with the stale capability reaches the database, which refuses it.
+    await expect(storeA.transition({ executionId, tenantId: north.tenantId, owner: 'stale-b', expectedVersion: 1, state: 'retry_wait', attempts: 1,
+      nextAttemptAt: later, lastErrorClass: 'timeout', keepLease: false, leaseExpiresAt: later, now: later })).rejects.toMatchObject({ code: '42501' });
+    expect(await stateOf(executionId)).toMatchObject({ lease_owner: 'stale-b' });
+  });
+
+  it('a rolled-back claim leaves no capability behind', async () => {
+    const executionId = await newExecution();
+    await expect(withBoundTransaction(app, fixture.starter, north.tenantId, 'workflow_drive', async (client) => {
+      await client.query('SELECT * FROM aegis_authority.workflow_claim($1, $2, $3)', [executionId, 'phantom', FAR]);
+      throw new Error('abort after claim');
+    })).rejects.toThrow('abort after claim');
+    expect(await capabilityCount(executionId)).toBe(0);
+    expect(await stateOf(executionId)).toMatchObject({ lease_owner: null });
+  });
+
+  it('the capability is removed when the lease is released, so a later consumption finds no live attempt', async () => {
+    const store = starterStore();
+    const executionId = await newExecution(store);
+    const token = await runAttempt(store, executionId, 'release-1');
+    const approvalId = await requestApproval(executionId, token);
+    expect(await capabilityCount(executionId)).toBe(1);
+    const now = await store.databaseNow(north.tenantId);
+    await store.transition({ executionId, tenantId: north.tenantId, owner: 'release-1', expectedVersion: 1, state: 'retry_wait', attempts: 1,
+      nextAttemptAt: now, lastErrorClass: 'timeout', keepLease: false, leaseExpiresAt: now, now });
+    expect(await capabilityCount(executionId)).toBe(0);
+    expect(await approvals().approve(approvalId, north.tenantId, fixture.approver)).toBe(false); // the execution is no longer running
+    expect(await consumeWith(approvalId, executionId, token)).toBe(false);
+  });
+
+  it('the holder cannot be bypassed by a direct edit of a non-state field, and the denied edits leave the state unchanged', async () => {
+    const store = starterStore();
+    const executionId = await newExecution(store);
+    await runAttempt(store, executionId, 'fields-1');
+    const before = await stateOf(executionId);
+    const edits = [
+      'UPDATE aegis.workflow_executions SET attempts = attempts + 1 WHERE execution_id = $1',
+      "UPDATE aegis.workflow_executions SET next_attempt_at = clock_timestamp() WHERE execution_id = $1",
+      "UPDATE aegis.workflow_executions SET last_error_class = 'permanent' WHERE execution_id = $1",
+      'UPDATE aegis.workflow_executions SET approval_granted = true WHERE execution_id = $1',
+      "UPDATE aegis.workflow_executions SET cancel_reason = 'rewritten' WHERE execution_id = $1",
+      "UPDATE aegis.workflow_executions SET lease_expires_at = clock_timestamp() + interval '10 minutes' WHERE execution_id = $1",
+    ];
+    for (const sql of edits) {
+      await expect(asPrincipal(fixture.starter, north.tenantId, 'workflow_drive', (client) => client.query(sql, [executionId])))
+        .rejects.toMatchObject({ code: '42501' });
+    }
+    expect(await stateOf(executionId)).toEqual(before);
+  });
+
+  it('cancellation metadata is recorded once: a second request keeps the first requester and reason, and a direct rewrite is refused', async () => {
+    const store = starterStore();
+    const executionId = await newExecution(store);
+    await runAttempt(store, executionId, 'cancel-meta');
+    expect(await store.requestCancel(executionId, north.tenantId, await store.databaseNow(north.tenantId), fixture.starter.subject, 'first reason'))
+      .toBe('cancel_requested');
+    expect(await store.requestCancel(executionId, north.tenantId, await store.databaseNow(north.tenantId), fixture.starter.subject, 'second reason'))
+      .toBe('cancel_requested');
+    expect((await admin.query<{ cancel_reason: string; cancel_requested_by: string }>(
+      'SELECT cancel_reason, cancel_requested_by FROM aegis.workflow_executions WHERE execution_id = $1', [executionId])).rows[0])
+      .toEqual({ cancel_reason: 'first reason', cancel_requested_by: fixture.starter.subject });
+    await expect(asPrincipal(fixture.starter, north.tenantId, 'workflow_drive', (client) =>
+      client.query("UPDATE aegis.workflow_executions SET cancel_requested_by = 'someone-else' WHERE execution_id = $1", [executionId])))
+      .rejects.toMatchObject({ code: '42501' });
+  });
+
+  it('an operator recovers a failed execution at the budget boundary, one attempt at a time, and each denial leaves the state unchanged', async () => {
+    const store = starterStore();
+    const executionId = (await store.createExecution(north.tenantId, `budget-${randomUUID()}`, 2, null)).executionId;
+    const operator = operatorStore();
+    const now = async () => store.databaseNow(north.tenantId);
+    const failAttempt = async (owner: string) => {
+      await runAttempt(store, executionId, owner);
+      await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: (await stateOf(executionId)).version, state: 'failed',
+        attempts: (await stateOf(executionId)).attempts, nextAttemptAt: null, lastErrorClass: 'permanent', keepLease: false, leaseExpiresAt: await now(), now: await now() });
+    };
+    await failAttempt('budget-1');
+    // Not exhausted (1 of 2): recovery keeps the budget.
+    expect(await operator.requeue(executionId, north.tenantId, fixture.operator.subject, 'first recovery', await now())).toMatchObject({ outcome: 'requeued' });
+    expect(await stateOf(executionId)).toMatchObject({ state: 'retry_wait', attempts: 1 });
+    expect((await admin.query<{ max_attempts: number }>('SELECT max_attempts FROM aegis.workflow_executions WHERE execution_id = $1', [executionId])).rows[0]!.max_attempts).toBe(2);
+    await runAttempt(store, executionId, 'budget-2');
+    await store.transition({ executionId, tenantId: north.tenantId, owner: 'budget-2', expectedVersion: (await stateOf(executionId)).version, state: 'failed',
+      attempts: 2, nextAttemptAt: null, lastErrorClass: 'permanent', keepLease: false, leaseExpiresAt: await now(), now: await now() });
+    // Exhausted (2 of 2): recovery grants exactly one more attempt, within the cap of ten.
+    expect(await operator.requeue(executionId, north.tenantId, fixture.operator.subject, 'second recovery', await now())).toMatchObject({ outcome: 'requeued' });
+    expect((await admin.query<{ max_attempts: number }>('SELECT max_attempts FROM aegis.workflow_executions WHERE execution_id = $1', [executionId])).rows[0]!.max_attempts).toBe(3);
+    await runAttempt(store, executionId, 'budget-3');
+    expect(await stateOf(executionId)).toMatchObject({ state: 'running', attempts: 3 });
+    // The attempt count cannot be raised directly, so no attempt starts past the recovered budget.
+    await expect(asPrincipal(fixture.starter, north.tenantId, 'workflow_drive', (client) =>
+      client.query('UPDATE aegis.workflow_executions SET attempts = attempts + 1 WHERE execution_id = $1', [executionId])))
+      .rejects.toMatchObject({ code: '42501' });
+    const before = await stateOf(executionId);
+    // Denials: a reader cannot recover; a retry_wait execution is not failed; a cancelled execution cannot be recovered.
+    expect((await otherStore().requeue(executionId, north.tenantId, fixture.other.subject, 'reader', await now())).outcome).not.toBe('requeued');
+    expect(await operator.requeue(executionId, north.tenantId, fixture.operator.subject, 'not failed', await now())).toEqual({ outcome: 'not_failed' });
+    expect(await stateOf(executionId)).toEqual(before);
+    const cancelled = await newExecution(store);
+    await store.requestCancel(cancelled, north.tenantId, await now(), fixture.starter.subject, 'withdrawn');
+    expect(await operator.requeue(cancelled, north.tenantId, fixture.operator.subject, 'try', await now())).toEqual({ outcome: 'not_failed' });
+    expect(await stateOf(cancelled)).toMatchObject({ state: 'cancelled' });
+  });
+
+  it('a historical unowned failed execution is refused for recovery and not reassigned', async () => {
+    const legacy = randomUUID();
+    await seedHistorical(`INSERT INTO aegis.workflow_executions (execution_id, tenant_id, idempotency_key, state, max_attempts, attempts, version)
+      VALUES ($1, $2, $3, 'failed', 3, 1, 2)`, [legacy, north.tenantId, `legacy-failed-${randomUUID()}`]);
+    expect(await operatorStore().requeue(legacy, north.tenantId, fixture.operator.subject, 'recover legacy', await starterStore().databaseNow(north.tenantId)))
+      .toEqual({ outcome: 'not_recoverable' });
+    expect(await stateOf(legacy)).toMatchObject({ state: 'failed', started_by_ref: null });
+  });
+
+  it('a cancellation request withdraws side-effect authority from the live attempt', async () => {
+    const store = starterStore();
+    const executionId = await newExecution(store);
+    const token = await runAttempt(store, executionId, 'withdraw-1');
+    const approvalId = await requestApproval(executionId, token);
+    expect(await approvals().approve(approvalId, north.tenantId, fixture.approver)).toBe(true);
+    expect(await store.requestCancel(executionId, north.tenantId, await store.databaseNow(north.tenantId), fixture.starter.subject, 'stop')).toBe('cancel_requested');
+    expect(await consumeWith(approvalId, executionId, token)).toBe(false);
+  });
+
+  it('a capability of a foreign tenant execution cannot consume this tenant’s approval', async () => {
+    const executionId = await newExecution();
+    const token = await runAttempt(starterStore(), executionId, 'tenant-binding');
+    const approvalId = await requestApproval(executionId, token);
+    expect(await approvals().approve(approvalId, north.tenantId, fixture.approver)).toBe(true);
+    const southStarter = await provisionWorkflowMember(admin, south.tenantId, 'reader', 'south-capability');
+    const southStore = createDurableStore(authorisedRunner(app, southStarter));
+    const southExecution = (await southStore.createExecution(south.tenantId, `south-cap-${randomUUID()}`, 3, null)).executionId;
+    const southToken = await runAttempt(southStore, southExecution, 'south-owner');
+    expect(await approvals().consume({ approvalId, tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DECIDE_DIGEST,
+      identity: fixture.starter, leaseToken: southToken })).toBe(false);
   });
 });

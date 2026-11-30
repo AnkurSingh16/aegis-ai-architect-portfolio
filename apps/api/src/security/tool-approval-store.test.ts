@@ -18,6 +18,7 @@ const identity = (subject: string): VerifiedIdentity =>
   ({ issuer: 'https://issuer.example.test/', subject, scopes: new Set(['read:cases', 'write:cases']), expiresAt: 4102444800 });
 const REQUESTER = identity('user-1');
 const REVIEWER = identity('reviewer-9');
+const LEASE = 'unit-attempt-capability';
 
 interface Call { text: string; values: readonly unknown[] }
 
@@ -46,7 +47,7 @@ describe('postgres approval store (unit, fake client)', () => {
     const { pool, calls, events } = fakePool(() => ({ rows: [], rowCount: 0 }));
     const store = createPostgresApprovalStore(pool);
     await store.get(APPROVAL, TENANT, REQUESTER);
-    await store.consume({ approvalId: APPROVAL, tenantId: TENANT, executionId: EXECUTION, toolName: 'case.close', actionDigest: 'a'.repeat(64), identity: REQUESTER });
+    await store.consume({ approvalId: APPROVAL, tenantId: TENANT, executionId: EXECUTION, toolName: 'case.close', actionDigest: 'a'.repeat(64), identity: REQUESTER, leaseToken: LEASE });
     expect(events).toEqual(['BEGIN', 'assertion', 'COMMIT', 'BEGIN', 'assertion', 'COMMIT']);
     expect(calls).toHaveLength(2);
   });
@@ -71,12 +72,12 @@ describe('postgres approval store (unit, fake client)', () => {
   });
 
   it('consumes through one definer operation: the approval, execution, tool and digest are all bound in that call', async () => {
-    const request = { approvalId: APPROVAL, tenantId: TENANT, executionId: EXECUTION, toolName: 'case.close', actionDigest: 'a'.repeat(64), identity: REQUESTER };
+    const request = { approvalId: APPROVAL, tenantId: TENANT, executionId: EXECUTION, toolName: 'case.close', actionDigest: 'a'.repeat(64), identity: REQUESTER, leaseToken: LEASE };
     const won = fakePool(() => ({ rows: [{ ok: true }], rowCount: 1 }));
     expect(await createPostgresApprovalStore(won.pool).consume(request)).toBe(true);
     expect(won.calls).toHaveLength(1);
-    expect(won.calls[0]!.text).toMatch(/aegis_authority\.approval_consume\(\$1, \$2, \$3, \$4\)/);
-    expect(won.calls[0]!.values).toEqual([APPROVAL, EXECUTION, 'case.close', 'a'.repeat(64)]);
+    expect(won.calls[0]!.text).toMatch(/aegis_authority\.approval_consume\(\$1, \$2, \$3, \$4, \$5\)/);
+    expect(won.calls[0]!.values).toEqual([APPROVAL, EXECUTION, 'case.close', 'a'.repeat(64), LEASE]);
 
     const lost = fakePool(() => ({ rows: [{ ok: false }], rowCount: 1 }));
     expect(await createPostgresApprovalStore(lost.pool).consume(request)).toBe(false);
@@ -98,20 +99,20 @@ describe('postgres approval store (unit, fake client)', () => {
   it('creates pending approvals only, with the requester taken from the verified identity', async () => {
     const { pool, calls } = fakePool(() => ({ rows: [{ approval_id: APPROVAL }], rowCount: 1 }));
     const id = await createPostgresApprovalStore(pool).create({
-      tenantId: TENANT, executionId: EXECUTION, toolName: 'case.close', actionDigest: 'b'.repeat(64), identity: REQUESTER, expiresAt: NOW,
+      tenantId: TENANT, executionId: EXECUTION, toolName: 'case.close', actionDigest: 'b'.repeat(64), identity: REQUESTER, expiresAt: NOW, leaseToken: LEASE,
     });
     expect(id).toBe(APPROVAL);
     expect(calls[0]!.text).toMatch(/aegis_authority\.approval_request/);
-    expect(calls[0]!.values).toEqual([EXECUTION, 'case.close', 'b'.repeat(64), NOW]);
+    expect(calls[0]!.values).toEqual([EXECUTION, 'case.close', 'b'.repeat(64), NOW, LEASE]);
   });
 
   it('rejects malformed identifiers and digests before any connection is used', async () => {
     const { pool, calls, events } = fakePool(() => ({ rows: [], rowCount: 0 }));
     const store = createPostgresApprovalStore(pool);
     await expect(store.get('not-a-uuid', TENANT, REQUESTER)).rejects.toThrow(RangeError);
-    await expect(store.consume({ approvalId: APPROVAL, tenantId: 'tenant-a', executionId: EXECUTION, toolName: 'case.close', actionDigest: 'a'.repeat(64), identity: REQUESTER }))
+    await expect(store.consume({ approvalId: APPROVAL, tenantId: 'tenant-a', executionId: EXECUTION, toolName: 'case.close', actionDigest: 'a'.repeat(64), identity: REQUESTER, leaseToken: LEASE }))
       .rejects.toThrow(RangeError);
-    await expect(store.consume({ approvalId: APPROVAL, tenantId: TENANT, executionId: EXECUTION, toolName: 'case.close', actionDigest: 'short', identity: REQUESTER }))
+    await expect(store.consume({ approvalId: APPROVAL, tenantId: TENANT, executionId: EXECUTION, toolName: 'case.close', actionDigest: 'short', identity: REQUESTER, leaseToken: LEASE }))
       .rejects.toThrow(RangeError);
     expect(calls).toHaveLength(0);
     expect(events).toHaveLength(0);

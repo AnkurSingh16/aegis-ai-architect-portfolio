@@ -134,6 +134,15 @@ export interface DurableStoreHooks {
 export function createDurableStore(run: AuthorisedRunner, hooks: DurableStoreHooks = {}) {
   /** Capability tokens this store instance obtained from claims, by execution. Held in memory only; never persisted or returned. */
   const leases = new Map<string, { owner: string; token: string }>();
+
+  /**
+   * The capability of this store's current attempt on an execution, for the attempt's own internal operations (approval request and
+   * consumption). Undefined when the owner label does not match the claim that issued it. Never persisted, logged or returned to a client.
+   */
+  const leaseCapability = (executionId: string, owner: string): string | undefined => {
+    const held = leases.get(executionId);
+    return held !== undefined && held.owner === owner ? held.token : undefined;
+  };
   return {
     /** Idempotent on (tenant, key): a repeated request returns the existing execution with created = false. */
     /**
@@ -159,11 +168,13 @@ export function createDurableStore(run: AuthorisedRunner, hooks: DurableStoreHoo
      * returns a capability token that only this process holds. The token is kept in memory for this store instance and presented on the
      * attempt's transitions. A takeover of an expired lease yields a new token, so the earlier holder cannot continue.
      */
+    leaseCapability,
+
     async claim(executionId: string, tenantId: string, owner: string, now: Date, leaseExpiresAt: Date): Promise<ExecutionRow | null> {
       assertUuid(executionId, 'executionId');
       assertUuid(tenantId, 'tenantId');
       const leaseMs = leaseExpiresAt.getTime() - now.getTime();
-      if (!Number.isInteger(leaseMs) || leaseMs < 1000 || leaseMs > 300_000) throw new RangeError('lease duration must be 1 to 300 seconds');
+      if (!Number.isInteger(leaseMs) || leaseMs < 100 || leaseMs > 300_000) throw new RangeError('lease duration must be 100 milliseconds to 300 seconds');
       return run(tenantId, 'workflow_drive', async (client) => {
         const result = await client.query<ClaimDbRow>('SELECT * FROM aegis_authority.workflow_claim($1, $2, $3)', [executionId, owner, leaseMs]);
         const row = result.rows[0];

@@ -23,6 +23,8 @@ export interface NewApproval {
   readonly identity: VerifiedIdentity;
   /** Lifetime end. The database accepts only a time in the future and at most one hour ahead, by its own clock. */
   readonly expiresAt: Date;
+  /** The requesting attempt's lease capability. The database requires the live attempt's capability to create a request. */
+  readonly leaseToken: string;
 }
 
 export interface ApprovalAdministration {
@@ -87,8 +89,8 @@ export function createPostgresApprovalStore(pool: Pool): ApprovalStore & Approva
       return authorisedRunner(pool, request.identity)(request.tenantId, 'workflow_drive', async (client) => {
         // One definer statement checks every condition (migration 034) and consumes exactly once.
         const result = await client.query<{ ok: boolean }>(
-          'SELECT aegis_authority.approval_consume($1, $2, $3, $4) AS ok',
-          [request.approvalId, request.executionId, request.toolName, request.actionDigest],
+          'SELECT aegis_authority.approval_consume($1, $2, $3, $4, $5) AS ok',
+          [request.approvalId, request.executionId, request.toolName, request.actionDigest, request.leaseToken],
         );
         return result.rows[0]?.ok === true;
       });
@@ -100,8 +102,8 @@ export function createPostgresApprovalStore(pool: Pool): ApprovalStore & Approva
       // Migration 034: one definer operation. It requires a live attempt of the verified requester's own execution.
       return authorisedRunner(pool, input.identity)(input.tenantId, 'workflow_drive', async (client) => {
         const result = await client.query<{ approval_id: string }>(
-          'SELECT aegis_authority.approval_request($1, $2, $3, $4) AS approval_id',
-          [input.executionId, input.toolName, input.actionDigest, input.expiresAt],
+          'SELECT aegis_authority.approval_request($1, $2, $3, $4, $5) AS approval_id',
+          [input.executionId, input.toolName, input.actionDigest, input.expiresAt, input.leaseToken],
         );
         const id = result.rows[0]?.approval_id;
         if (!id) throw new Error('approval was not created');

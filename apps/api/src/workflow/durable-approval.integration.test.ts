@@ -39,8 +39,8 @@ const approvals = createPostgresApprovalStore(pool);
 /** Gate backed by the tool approval store, for one execution, as the starter. Expiry is judged by the database clock. */
 function gateFor(tenantId: string, executionId: string): ApprovalGate {
   return {
-    createApproval: async () => approvals.create({
-      tenantId, executionId, toolName: TOOL, actionDigest: DIGEST, identity: starter,
+    createApproval: async (leaseToken) => approvals.create({
+      tenantId, executionId, toolName: TOOL, actionDigest: DIGEST, identity: starter, leaseToken,
       expiresAt: new Date((await store.databaseNow(tenantId)).getTime() + 600_000),
     }),
     status: async (approvalId) => {
@@ -51,7 +51,7 @@ function gateFor(tenantId: string, executionId: string): ApprovalGate {
       if (record.status === 'consumed') return 'consumed';
       return 'rejected';
     },
-    consume: (approvalId) => approvals.consume({ approvalId, tenantId, executionId, toolName: TOOL, actionDigest: DIGEST, identity: starter }),
+    consume: (approvalId, leaseToken) => approvals.consume({ approvalId, tenantId, executionId, toolName: TOOL, actionDigest: DIGEST, identity: starter, leaseToken }),
   };
 }
 
@@ -137,7 +137,7 @@ describe('approval waits in real PostgreSQL', () => {
     if (requested.status !== 'approval_requested') throw new Error('expected an approval request');
     await approvals.approve(requested.approvalId, tenantA, approver);
     await resumeApprovalWait({ store, executionId, tenantId: tenantA, gate, clock: realClock });
-    await gate.consume(requested.approvalId); // another consumer wins
+    await gate.consume(requested.approvalId, ''); // another consumer presents no capability
     let steps = 0;
     expect(await runDurableAttempt(drive(executionId, tenantA, async () => { steps += 1; }, gate)))
       .toEqual({ status: 'cancelled', reason: 'approval_already_consumed' });

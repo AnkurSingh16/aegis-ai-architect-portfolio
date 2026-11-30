@@ -128,6 +128,28 @@ async function expectHeadPrivileges(pool: Pool): Promise<void> {
 }
 
 /**
+ * B1.5 head privileges (migrations 033 to 035) for the application login: the definer operations it may execute, and the direct writes and
+ * protected reads it may not perform. Table and column privileges are checked separately, as the runtime verifier does.
+ */
+async function expectWorkflowHeadPrivileges(pool: Pool): Promise<void> {
+  const workflow = (await pool.query<Record<string, boolean>>(`
+    SELECT has_table_privilege('aegis_app', 'aegis.workflow_executions', 'INSERT') AS wf_insert,
+           has_table_privilege('aegis_app', 'aegis.workflow_checkpoints', 'INSERT') AS checkpoint_insert,
+           has_table_privilege('aegis_app', 'aegis.tool_approvals', 'INSERT') AS approval_insert,
+           has_table_privilege('aegis_app', 'aegis.tool_approvals', 'UPDATE') AS approval_update,
+           has_table_privilege('aegis_app', 'aegis.rate_limit_buckets', 'SELECT') AS bucket_select,
+           has_table_privilege('aegis_app', 'aegis_authority.workflow_lease_capabilities', 'SELECT') AS capability_read,
+           has_function_privilege('aegis_app', 'aegis_authority.workflow_create_execution(text,integer,text)', 'EXECUTE') AS create_execute,
+           has_function_privilege('aegis_app', 'aegis_authority.workflow_claim(uuid,text,integer)', 'EXECUTE') AS claim_execute,
+           has_function_privilege('aegis_app', 'aegis_authority.approval_consume(uuid,uuid,text,text,text)', 'EXECUTE') AS consume_execute,
+           has_function_privilege('aegis_app', 'aegis_authority.approval_lease_live(uuid,uuid,text,text)', 'EXECUTE') AS lease_live_execute,
+           has_function_privilege('aegis_app', 'aegis_authority.take_rate_token(text)', 'EXECUTE') AS take_execute`)).rows[0];
+  expect(workflow).toEqual({ wf_insert: false, checkpoint_insert: false, approval_insert: false, approval_update: false, bucket_select: false,
+    capability_read: false, create_execute: true, claim_execute: true, consume_execute: true, lease_live_execute: false, take_execute: true });
+}
+
+
+/**
  * Seeds one synthetic case and its audit record before the upgrade, through the path supported at the baseline.
  * - 027: the fixture role (SET ROLE aegis_fixture) with the fixture access mode and the tenant context. The audit trigger of that era
  *   records the case.
@@ -176,6 +198,7 @@ const baselines = [
   ['031', '031_verified_authority_remediation.sql'],
   ['032', '032_verified_authority_least_privilege.sql'],
   ['033', '033_workflow_approval_rate_limit_authority.sql'],
+  ['034', '034_workflow_authority_integrity.sql'],
 ] as const;
 
 describe.each(baselines)('explicit upgrade from migration %s to the head', (label, file) => {
@@ -209,8 +232,9 @@ describe.each(baselines)('explicit upgrade from migration %s to the head', (labe
       .toEqual([{ principal_ref: historicalRef }]);
     expect((await db.pool.query<{ latest: string }>(
       'SELECT version AS latest FROM aegis_migrations.versions ORDER BY version DESC LIMIT 1')).rows[0].latest)
-      .toBe('034_workflow_authority_integrity.sql');
+      .toBe('035_workflow_capability_binding.sql');
     await expectHeadPrivileges(db.pool);
+    await expectWorkflowHeadPrivileges(db.pool);
 
     const app = createDatabasePool(appUrlFor(db.url), 2);
     try {

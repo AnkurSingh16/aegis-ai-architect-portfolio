@@ -41,7 +41,7 @@ const EXECUTION = '44444444-4444-4444-8444-444444444444';
 let ctx!: RequestContext;
 beforeAll(async () => {
   const auth = await createTestAuthentication();
-  ctx = verifiedRequestContext(await auth.principal('user-1', ['cases:write']), { tenantId: 'tenant-a', agentId: 'triage-agent', now: NOW, executionId: EXECUTION });
+  ctx = verifiedRequestContext(await auth.principal('user-1', ['cases:write']), { tenantId: 'tenant-a', agentId: 'triage-agent', now: NOW, executionId: EXECUTION, leaseToken: 'unit-lease-capability' });
 });
 const approved = (approvalId: string, overrides: Partial<ApprovalRecord> = {}): ApprovalRecord => ({
   approvalId, tenantId: 'tenant-a', actionDigest: digest, status: 'approved', approvedBy: 'reviewer-9',

@@ -49,6 +49,8 @@ export interface RequestContext {
   readonly identity: VerifiedIdentity;
   /** The workflow execution this call belongs to. An approval can be consumed only for the execution it was requested for. */
   readonly executionId?: string;
+  /** The current attempt's lease capability. In memory only: never logged, audited, returned to a client or written to a payload. */
+  readonly leaseToken?: string;
 }
 
 /**
@@ -63,6 +65,7 @@ export interface ContextBinding {
   readonly agentId: string;
   readonly now: Date;
   readonly executionId?: string;
+  readonly leaseToken?: string;
 }
 
 /** Thrown when a context is requested for a principal the authentication layer did not produce. */
@@ -85,6 +88,7 @@ export function verifiedRequestContext(principal: VerifiedPrincipal, binding: Co
     now: binding.now,
     identity: { issuer: principal.issuer, subject: principal.subject, scopes: new Set(principal.scopes), expiresAt: principal.expiresAt },
     ...(binding.executionId !== undefined ? { executionId: binding.executionId } : {}),
+    ...(binding.leaseToken !== undefined ? { leaseToken: binding.leaseToken } : {}),
   };
   verifiedContexts.add(context);
   return context;
@@ -111,6 +115,8 @@ export interface ApprovalConsumption {
   readonly toolName: string;
   readonly actionDigest: string;
   readonly identity: VerifiedIdentity;
+  /** The current attempt's lease capability. Required: the database refuses consumption without the capability of the live attempt. */
+  readonly leaseToken: string;
 }
 
 /** Approval lookups are performed by the gateway from its trusted store. Model output never supplies one. */
@@ -247,11 +253,11 @@ export class ToolGateway {
     const allowed = reasons.length === 0 && tool !== undefined && agent !== undefined;
     let runId: string | undefined;
     if (allowed) {
-      if (approvalRequired && call.approvalId !== undefined && context.executionId !== undefined) {
+      if (approvalRequired && call.approvalId !== undefined && context.executionId !== undefined && context.leaseToken !== undefined) {
         // Single atomic consume, bound to the execution, tool, digest and requester. If another request won the race, fail closed.
         const consumed = await this.approvals.consume({
           approvalId: call.approvalId, tenantId: context.tenantId, executionId: context.executionId,
-          toolName: call.toolName, actionDigest: digest, identity: context.identity,
+          toolName: call.toolName, actionDigest: digest, identity: context.identity, leaseToken: context.leaseToken,
         });
         if (!consumed) reasons.push('approval_consumed');
       }
@@ -285,7 +291,7 @@ export class ToolGateway {
   }
 
   private async checkApproval(call: ToolCall, context: RequestContext, digest: string): Promise<DenyReason[]> {
-    if (call.approvalId === undefined || context.executionId === undefined) return ['approval_required'];
+    if (call.approvalId === undefined || context.executionId === undefined || context.leaseToken === undefined) return ['approval_required'];
     const approval = await this.approvals.get(call.approvalId, context.tenantId, context.identity);
     if (!approval) return ['approval_required'];
     // These reasons explain a refusal. The authority decision is the database's atomic consume, which repeats every condition below.
