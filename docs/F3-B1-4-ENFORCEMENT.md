@@ -1,7 +1,7 @@
 # F3 verified authority enforcement (Phase B1.4): effective state, tested guarantees and limits
 
-Status: **B1.4 implementation complete in source; qualification depends on the exact-head CI run recorded in the PR description.** F3 is **not**
-remediated. Remaining work is listed in section 8.
+Status: **B1.4 technical PASS** for qualified implementation `04d72bbb56e5dbba59cf190a0ad9a0f171270239` (CI run `46339295649`, SUCCESS; see
+section 11). F3 is **not** remediated: B1.5 and B1.6 remain. Remaining work is listed in section 8.
 
 Migrations: 001–027 are the frozen base. 028 introduced the enforcement, 029 corrected it, 030 moved gateway event writes into the database.
 Each later migration is additive and was not written into an earlier one.
@@ -129,3 +129,58 @@ The list above is derived from migration source. The effective catalogue from CI
 - Key rotation procedure, end to end.
 - Migration fresh and upgrade paths beyond the counts and version assertions already in the suites, unless CI confirms them.
 - Constant-time behaviour of the MAC comparison: not claimed (see `docs/F3-CRYPTOGRAPHIC-COMPARISON.md`).
+
+## 11. B1.4 qualification (closure)
+
+**Result: B1.4 technical PASS** for the qualified implementation `04d72bbb56e5dbba59cf190a0ad9a0f171270239`, CI run `46339295649`, job
+`141586875025`, conclusion SUCCESS. This is a technical qualification from the CI evidence above. It is not an independent human security
+approval, and it does not close F3: B1.5 and B1.6 remain.
+
+The historical vulnerability reproductions (B2 principal forgery, B3 gateway membership enumeration, and the pre-cutover baseline) are preserved in
+`security/f3-baseline.integration.test.ts` and in the pre-cutover catalogue. They are the **historical reproduction** of the exposure. The corrected
+denial evidence is the B1.4 suite listed below. The two are reported separately and must not be read as one another.
+
+### 11.1 Scope of the qualification
+
+- Migration upgrades: five historical upgrades from baselines 027 to 031 reach migration 032 with the runtime-role verifier passing after upgrade
+  and case provenance preserved (fixture role at 027; signed `case_write` from 028 onward).
+- Fresh installation: the latest migration (032) on an empty database. The authority signer is refused when missing (`authority signer
+  unavailable`). With a deliberately configured signer, the database refuses the bound grant with `42501` when the database key or
+  configuration is missing. After provisioning, the grant returns `reader` and the case is readable. Each removed row is restored.
+- Missing key or configuration: distinct refusals for a missing signer, missing database key and missing configuration. A missing signer
+  is refused before any database call.
+- Effective privileges: the runtime role cannot insert or update `chunk_embeddings` directly, cannot execute `embeddable_chunk`, cannot
+  take the owner role, and `store_chunk_embedding` is not granted to PUBLIC. Explicit ACL entries and effective privileges are distinguished
+  as described in `docs/F3-AUTHORITY-INVENTORY.md`.
+- Fixture restrictions: a fixture key authorises only the reserved issuer, the `aegis_app` login, and `case_read` / `case_write`, and only
+  through an explicit `fixture_grants` row. Fixture identities cannot record authenticated case reviews, read record data, or use embedding
+  or gateway purposes.
+- Embedding authority: reads need `record_read` derived from `case_read`; direct runtime writes are denied; `store_chunk_embedding` is the
+  only write route. Migration 032 removes the application login's EXECUTE on `embeddable_chunk`. The production write path is
+  `storeChunkEmbeddings` in `apps/api/src/retrieval/vector-retrieval.ts`. The test helper `storeEmbeddingsAsOperator` in
+  `apps/api/src/retrieval/embedding-test-authority.ts` calls the same operation under a signed `embedding_write` assertion on the runtime
+  login, and it is test-only.
+- Gateway event integrity: gateway events are written by database triggers (030), not by gateway INSERT privilege.
+- Cancellation metadata boundary: the gateway may set the cancellation flag and reason only through the guarded update (`gateway_cancel_guard`).
+  Phase A cancellation regressions pass 60/60.
+
+### 11.2 Environment-gated skips
+
+Eleven tests were skipped in CI, each accounted for in `docs/F3-AUTHORITY-INVENTORY.md` ("The 11 environment-gated skips"): nine RAG live tests
+and one documents live test gated by `AEGIS_LIVE_OLLAMA=1`, and one messaging restart test gated by `P5_TEST_CONTAINER`. None is an authority
+test.
+
+### 11.3 Corrections recorded during qualification
+
+- Migration 027 does revoke PUBLIC EXECUTE on `decode_fields` (section 9). The C19 comment in migration 031 is wrong and cannot be changed in
+  place (checksum).
+- The pre-qualification CI runs that failed (for example run 46257980318, with the runtime-role verifier still requiring the column INSERT
+  removed by 031) are historical; the verifier was corrected in `9d4bb2c`.
+
+### 11.4 Not claimed
+
+- B1.5 authority (workflow executions and checkpoints, tool approvals, rate-limit buckets, raw tenant-setting writers) remains open. See the
+  inventory section "Post-B1.4 status of the authority paths".
+- F2 (fixture role), F4 (agent-table participant roles), F7 (ingestion login) and T2 remain open and unaccepted.
+- No production readiness is claimed, and no live model quality is claimed.
+- Constant-time MAC comparison is not claimed.

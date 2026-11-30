@@ -7,6 +7,10 @@
 > by the runtime evidence cited there: the nested membership policy made the case, tenant and audit predicates principal-bound only through a
 > caller-controlled session value, so they were forgeable (B2), not safely principal-bound.
 
+> **B1.4 closure (qualified implementation `04d72bbb56e5dbba59cf190a0ad9a0f171270239`).** Technical PASS for B1.4 is recorded in section
+> "B1.4 closure and post-032 status" at the end of this document. The historical statements below are preserved as the pre-B1.4 record;
+> the current effective state is in that section and in `docs/F3-B1-4-ENFORCEMENT.md`. F3 remains **open** until B1.5 and B1.6.
+
 Status: **static inventory from the migration sources at `0cb778a`**. It is not a live catalogue dump. No PostgreSQL was reachable locally,
 so it does not establish what the database holds. The CI baseline (`apps/api/src/security/f3-baseline.integration.test.ts`) and a catalogue
 dump in a later step are the runtime evidence. Read this as a map of where to look, plus one confirmed finding.
@@ -90,3 +94,55 @@ application-side `principal_ref` comparison (`src/investigation/gateway.ts`), no
 - Other tables created after migration 026 (none at this commit).
 - Rate-limit enforcement (`rate_limit_buckets`) as a separate authority path.
 - Durable workflow checkpoints as a privileged write path (`workflow_checkpoints`, class C).
+
+## B1.4 closure and post-032 status
+
+### Qualification evidence (reported by the independent verifier; CI log parsed)
+
+- Qualified implementation SHA: `04d72bbb56e5dbba59cf190a0ad9a0f171270239`.
+- CI run `46339295649`, job `141586875025`, conclusion SUCCESS. All substantive stages passed: infrastructure, API unit, web unit, PostgreSQL,
+  build, whitespace (`git diff --check`) and Auth0 Terraform validation.
+- Executed tests: infrastructure 258 passed; API unit 122 files and 1,186 passed; web unit six files and 75 passed; PostgreSQL 37 files passed
+  and nine files skipped; PostgreSQL tests 471 passed, zero failed, 11 skipped. Total executed: 1,990 passed.
+- Focused suites: authority corrections 47/47; cryptographic verifier 37/37; bound authority 25/25; F3 denial regressions 11/11; fixture
+  boundary 8/8; Phase A cancellation regressions 60/60; storage integration 26/26; migration compatibility and privileges 7/7.
+- Coverage (thresholds unchanged): API 61.45% statements, 65.43% branches, 61.94% functions, 63.34% lines. Web 70.41% statements, 65.60%
+  branches, 69.23% functions, 80.63% lines.
+- The last commit before qualification (`04d72bb`) changed only `migration-upgrade.integration.test.ts`. Migrations 001–032 are unchanged.
+
+### The 11 environment-gated skips, accounted for
+
+| Gate | Test | Count |
+|---|---|---|
+| `AEGIS_LIVE_OLLAMA=1` not set | `rag/abstention-vector-evaluation`, `rag/retrieval-set-v2-rank-check`, `rag/retrieval-set-v3-rank-check`, `rag/retrieval-rerank`, `rag/floor-calibration`, `rag/floor-calibration-v4`, `rag/generator-evaluation`, `rag/ollama-generator`, `rag/answer-routes.live` (one test each) | 9 |
+| `AEGIS_LIVE_OLLAMA=1` not set | `documents.integration.test.ts`: "embeds the corpus with the local model and measures each approach" | 1 |
+| `P5_TEST_CONTAINER` not set | `orchestration/messaging/messaging-multiprocess`: database restart test (`it.skip`) | 1 |
+| | **Total** | **11** |
+
+None of these 11 tests is a B1.4 authority test. The live tests need a local model and are development evidence only; they do not establish
+live RAG quality. The container test needs a restartable Docker container and is not run in CI.
+
+### Effective catalogue after migration 032 (independently parsed from the CI log)
+
+- 32 applied migrations; 11 roles; 29 tables; 85 policies; 24 triggers; 65 functions; pgcrypto 1.3 installed in `aegis_crypto`.
+- Explicit ACL entries: 355 table grant entries, 208 column grant entries, 39 function EXECUTE grant entries.
+
+Explicit ACL entries (`aclexplode`) are **not** effective privileges. Effective access also depends on owner privileges, PUBLIC grants and
+default ACLs. The qualified effective-privilege claims are limited to what the CI tests check directly: the runtime role cannot insert or
+update `chunk_embeddings` directly, cannot execute `embeddable_chunk`, cannot take the owner role, and `store_chunk_embedding` is not granted
+to PUBLIC; `decode_fields` has no PUBLIC execution (027, reinforced by 031). A full effective-privilege analysis of every object is not claimed.
+
+### Post-B1.4 status of the authority paths
+
+| Path | Status after B1.4 | Owner |
+|---|---|---|
+| Embedding read and write (`chunk_embeddings`, `store_chunk_embedding`) | Qualified. Reads need `record_read` from `case_read`; direct runtime writes denied; `store_chunk_embedding` is the only write route. | B1.4 (migrations 028–032) |
+| Case, review, membership and document reads | Qualified under `case_read` and `record_read`. | B1.4 |
+| Gateway investigation requests, executions and events | Qualified; events produced by database triggers. | B1.4 (030) |
+| Workflow executions and checkpoints (`workflow_*` policies, migration 008) | Tenant GUC only; open. Multi-transaction `tenantRunner` in `workflow-routes.ts` sets only the tenant setting. | B1.5 |
+| Tool approvals (`tool_approvals`, migration 007) | Tenant GUC only; open. | B1.5 |
+| Rate-limit buckets (`rate_limit_buckets`, migration 013) | Policy has no `TO` clause and applies to PUBLIC; tenant GUC only; open. | B1.5 |
+| Raw tenant-setting writers in application code (`auth/transaction.ts`, `orchestration/messaging/context.ts`) | Open; to be inventoried and removed or bound in B1.5. | B1.5 |
+| Orchestrator, triage, retrieval, reviewer and operator policies on agent tables | Open (F4). | Later step |
+| Ingestion login (`aegis_ingest`) | Open (F7). | Later step |
+| Fixture role (`aegis_fixture`) | Open (F2). | Later step |
