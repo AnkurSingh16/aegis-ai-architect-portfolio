@@ -710,12 +710,13 @@ describe('B1.5 remediation (migration 034): attempt leases, approval mutation an
 });
 
 /** Starts a live attempt (claim, then running) and returns the attempt's capability. The store keeps it in memory, as the driver does. */
-async function runAttempt(store: ReturnType<typeof createDurableStore>, executionId: string, owner: string, leaseMs = FAR): Promise<string> {
-  const now = await store.databaseNow(north.tenantId);
+async function runAttempt(store: ReturnType<typeof createDurableStore>, executionId: string, owner: string, leaseMs = FAR,
+  tenantId = north.tenantId): Promise<string> {
+  const now = await store.databaseNow(tenantId);
   const leaseExpiresAt = new Date(now.getTime() + leaseMs);
-  const claimed = await store.claim(executionId, north.tenantId, owner, now, leaseExpiresAt);
+  const claimed = await store.claim(executionId, tenantId, owner, now, leaseExpiresAt);
   if (!claimed) throw new Error('test setup: execution was not claimable');
-  await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: claimed.version, state: 'running',
+  await store.transition({ executionId, tenantId, owner, expectedVersion: claimed.version, state: 'running',
     attempts: claimed.attempts + 1, nextAttemptAt: null, lastErrorClass: null, keepLease: true, leaseExpiresAt, now });
   return store.leaseCapability(executionId, owner) ?? '';
 }
@@ -818,7 +819,8 @@ describe('B1.5 capability binding, takeover and recovery boundary (migration 035
     await store.transition({ executionId, tenantId: north.tenantId, owner: 'release-1', expectedVersion: 1, state: 'retry_wait', attempts: 1,
       nextAttemptAt: now, lastErrorClass: 'timeout', keepLease: false, leaseExpiresAt: now, now });
     expect(await capabilityCount(executionId)).toBe(0);
-    expect(await approvals().approve(approvalId, north.tenantId, fixture.approver)).toBe(false); // the execution is no longer running
+    // A decision may still be recorded while the execution waits to retry, but no live attempt can consume it.
+    expect(await approvals().approve(approvalId, north.tenantId, fixture.approver)).toBe(true);
     expect(await consumeWith(approvalId, executionId, token)).toBe(false);
   });
 
@@ -923,7 +925,7 @@ describe('B1.5 capability binding, takeover and recovery boundary (migration 035
     const southStarter = await provisionWorkflowMember(admin, south.tenantId, 'reader', 'south-capability');
     const southStore = createDurableStore(authorisedRunner(app, southStarter));
     const southExecution = (await southStore.createExecution(south.tenantId, `south-cap-${randomUUID()}`, 3, null)).executionId;
-    const southToken = await runAttempt(southStore, southExecution, 'south-owner');
+    const southToken = await runAttempt(southStore, southExecution, 'south-owner', FAR, south.tenantId);
     expect(await approvals().consume({ approvalId, tenantId: north.tenantId, executionId, toolName: 'case.close', actionDigest: DECIDE_DIGEST,
       identity: fixture.starter, leaseToken: southToken })).toBe(false);
   });

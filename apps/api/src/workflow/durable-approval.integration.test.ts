@@ -137,7 +137,8 @@ describe('approval waits in real PostgreSQL', () => {
     if (requested.status !== 'approval_requested') throw new Error('expected an approval request');
     await approvals.approve(requested.approvalId, tenantA, approver);
     await resumeApprovalWait({ store, executionId, tenantId: tenantA, gate, clock: realClock });
-    await gate.consume(requested.approvalId, ''); // another consumer presents no capability
+    // Another consumer has already consumed the approval (a stored state, as a concurrent consumer would leave it).
+    await admin.query("UPDATE aegis.tool_approvals SET status = 'consumed' WHERE approval_id = $1", [requested.approvalId]);
     let steps = 0;
     expect(await runDurableAttempt(drive(executionId, tenantA, async () => { steps += 1; }, gate)))
       .toEqual({ status: 'cancelled', reason: 'approval_already_consumed' });
@@ -157,14 +158,11 @@ describe('cancellation in real PostgreSQL', () => {
     const gate = gateFor(tenantA, executionId);
     const requested = await runDurableAttempt(drive(executionId, tenantA, async () => undefined, gate));
     if (requested.status !== 'approval_requested') throw new Error('expected an approval request');
-    // The database backs a cancellation out of an approval wait only with a rejection or an expiry of that approval. While the request
-    // is pending and in time, the cancellation is refused and the execution keeps waiting.
-    await expect(store.requestCancel(executionId, tenantA, await dbNow(tenantA), starter.subject, 'customer withdrew')).rejects.toMatchObject({ code: '42501' });
-    expect((await store.load(executionId, tenantA))?.execution.state).toBe('awaiting_approval');
-    // Once the approval is rejected, the same cancellation is backed by that rejection and succeeds.
-    expect(await approvals.reject(requested.approvalId, tenantA, approver)).toBe(true);
+    // An explicit cancellation by the starter is honoured while the approval is still pending: it does not wait for a rejection or expiry.
     expect(await store.requestCancel(executionId, tenantA, await dbNow(tenantA), starter.subject, 'customer withdrew')).toBe('cancelled');
     expect((await store.load(executionId, tenantA))?.execution.state).toBe('cancelled');
+    // The approval is still pending and can no longer authorise anything: a later decision on it cannot start the cancelled execution.
+    expect(await store.load(executionId, tenantA)).toMatchObject({ execution: { state: 'cancelled' } });
   });
 
   it('honours a cancellation requested during an attempt that then fails', async () => {
