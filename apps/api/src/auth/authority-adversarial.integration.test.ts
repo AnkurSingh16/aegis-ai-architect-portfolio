@@ -409,7 +409,8 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     const first = await requestApproval(executionId, token); // positive control: the live lease authorises a request
     expect(await approvalState(first)).toMatchObject({ status: 'pending', consumed: false });
     await sleep(2500);
-    expect(await refusedAs(() => requestApproval(executionId, token))).toMatch(/^(42501|P0001)$/);
+    expect(await refusedAs(() => requestApproval(executionId, token))).toMatch(/^(42501|    // The store checks recoverability in the same UPDATE, so the refusal is an outcome with no row moved, not an exception.
+    expect(await store.requeue(executionId, north.tenantId, 'b16-rec-operator', 'b16 recovery', new Date())).toEqual({ outcome: 'not_recoverable' });
     expect(await approvalCountFor(executionId)).toBe(1);
   }, 20_000);
 
@@ -771,7 +772,12 @@ async function waitForBlocked(count: number): Promise<void> {
     const blocked = Number((await admin.query<{ n: string }>(
       `SELECT count(*)::text AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()`)).rows[0]!.n);
     if (blocked >= count) return;
-    if (Date.now() > deadline) throw new Error(`expected ${count} statements queued on a lock, saw ${blocked}`);
+    if (Date.now() > deadline) {
+      // Diagnostics only: session states and wait events, never statement parameters or any capability value.
+      const sessions = (await admin.query<{ state: string; wait: string | null; query: string }>(
+        `SELECT state, wait_event_type AS wait, left(regexp_replace(query, '\\s+', ' ', 'g'), 60) AS query FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`)).rows;
+      throw new Error(`expected ${count} statements queued on a lock, saw ${blocked}; sessions: ${JSON.stringify(sessions)}`);
+    }
     await sleep(50);
   }
 }
@@ -985,7 +991,7 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     } finally {
       await lock.release().catch(() => undefined);
     }
-    expect(requeueOutcome).toBeDefined();
+    expect(requeueOutcome).toEqual({ outcome: 'requeued', version: expect.any(Number), attempts: 1 }); // in either lock order
     const row = await executionRow(executionId);
     expect(row).toMatchObject({ state: 'retry_wait', attempts: 1 }); // requeue committed; the attempt count did not move
     if (claimResult === null) {

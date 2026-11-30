@@ -86,7 +86,7 @@ describe('migration 016 on disposable databases', () => {
     // Eleven migrations are pending after 015: 016 through 026 (019 intake fix; 020 fixture bypass removal; 021 tenant-bound participants;
     // 022 messaging provenance; 023 cancellation enforcement; 024 orchestrator-owned cancellation; 025 retry state and fairness;
     // 026 scheduling generation).
-    expect(await migrateDatabase(db.url, appPassword, ingestPassword)).toBe(21);
+    expect(await migrateDatabase(db.url, appPassword, ingestPassword)).toBe(22);
     expect(await migrateDatabase(db.url, appPassword, ingestPassword)).toBe(0);
     const versions = await pool.query<{ version: string }>('SELECT version FROM aegis_migrations.versions ORDER BY version');
     expect(versions.rows.slice(-21).map((row) => row.version)).toEqual(['016_agent_execution_state.sql', '017_transactional_messaging.sql',
