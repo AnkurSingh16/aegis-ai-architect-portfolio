@@ -5,6 +5,7 @@ import { resolveFixture } from '../storage/config.js';
 import { createDatabasePool } from '../storage/database.js';
 import { roleUrl } from '../orchestration/messaging/testing/support.js';
 import { applicationSigner, authorisedRunner, withBoundTransaction, type AuthorityPurpose, type VerifiedIdentity } from './authority-session.js';
+import { withAuthenticatedTransaction } from './transaction.js';
 import { assertionForTest, APP_KEY_ID, TEST_AUDIENCE } from './authority-test-provisioning.js';
 import { createDurableStore } from '../workflow/durable-store.js';
 import { provisionWorkflowMember, revokeWorkflowMember } from '../workflow/workflow-test-authority.js';
@@ -88,6 +89,16 @@ afterAll(async () => {
 });
 
 describe('B1.6 positive controls (production paths)', () => {
+  it('an authenticated transaction reads its tenant through the verified grant alone, with no raw tenant setting', async () => {
+    // Runs through the production withAuthenticatedTransaction path, which no longer writes aegis.tenant_id.
+    const readable = await withAuthenticatedTransaction(app, operator, north.tenantId, 'read:cases', async (client) => {
+      const raw = await client.query("SELECT NULLIF(current_setting('aegis.tenant_id', true), '') AS v");
+      expect(raw.rows[0]!.v).toBeNull();
+      return (await client.query('SELECT id FROM aegis.tenants WHERE id = $1', [north.tenantId])).rowCount ?? 0;
+    });
+    expect(readable).toBe(1);
+  });
+
   it('a correct bound assertion reads the tenant rows through the production runtime path', async () => {
     const n = await withBoundTransaction(app, operator, north.tenantId, 'workflow_read', async (client) =>
       (await client.query(readProbe, [north.tenantId])).rowCount ?? 0);
@@ -228,11 +239,12 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
       await withBoundTransaction(single, operator, north.tenantId, 'workflow_read', async (client) => {
         await client.query('SELECT 1');
       });
-      const leftover = await rawTxn(single, async (client) => {
+      // Compare a boolean, never the value: a failing assertion must not print a live assertion in its diff.
+      const cleared = await rawTxn(single, async (client) => {
         const r = await client.query<{ v: string | null }>("SELECT NULLIF(current_setting('aegis.assertion', true), '') AS v");
-        return r.rows[0]!.v;
+        return r.rows[0]!.v === null;
       });
-      expect(leftover).toBeNull();
+      expect(cleared).toBe(true);
     } finally {
       await single.end();
     }
@@ -245,9 +257,13 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
     expect(before).toBeGreaterThanOrEqual(1);
     await revokeWorkflowMember(admin, revocable, north.tenantId);
     // After revocation the bound grant is empty, so the read is either refused by the database or sees no rows.
+    // Only a database refusal (permission or guard) or an empty result is acceptable. Any other error fails the test.
     const after = await withBoundTransaction(app, revocable, north.tenantId, 'workflow_read', async (client) =>
-      (await client.query(readProbe, [north.tenantId])).rowCount ?? 0).catch(() => -1);
-    expect(after).toBeLessThanOrEqual(0);
+      (await client.query(readProbe, [north.tenantId])).rowCount ?? 0).catch((error: { code?: string }) => {
+        if (error.code === '42501' || error.code === 'P0001') return 0;
+        throw error;
+      });
+    expect(after).toBe(0);
   });
 
   it('gateway login with an application assertion: not allowed to read workflow rows', async () => {
@@ -282,7 +298,7 @@ describe('B1.6 effective privilege catalogue (runtime role attributes, membershi
       WHERE n.nspname = 'aegis_authority' AND p.prosecdef`);
     expect(all.rows.length).toBeGreaterThan(0);
     const unpinned = all.rows.filter((row) => row.owner !== 'aegis_authority_owner'
-      || !(row.cfg ?? []).some((entry) => entry.startsWith('search_path=')));
+      || !(row.cfg ?? []).includes('search_path=pg_catalog, pg_temp'));
     expect(unpinned.map((row) => row.proname)).toEqual([]);
   });
 
@@ -304,9 +320,12 @@ describe('B1.6 effective privilege catalogue (runtime role attributes, membershi
         AND (roles @> ARRAY['aegis_app']::name[] OR roles @> ARRAY['public']::name[])
       ORDER BY tablename, policyname`);
     const found = rows.rows.map((row) => `${row.tablename}.${row.policyname}`);
-    expect(found.length).toBeGreaterThan(0);
-    expect(found).toEqual(expect.arrayContaining(['chunk_embeddings.chunk_embedding_tenant_read']));
+    // Migrations 029 to 031 retired the chunk-embedding raw policies; they must not reappear.
+    expect(found).not.toContain('chunk_embeddings.chunk_embedding_tenant_read');
+    expect(found).not.toContain('chunk_embeddings.chunk_embedding_tenant_insert');
+    // The raw policies that remain are open F3/F4 items. They are listed so that any change is noticed.
     expect(found).toEqual(expect.arrayContaining(['agent_outbox.agent_outbox_tenant_read']));
+    expect(found).toEqual(expect.arrayContaining(['agent_executions.agent_execution_tenant_read']));
   });
 });
 
@@ -408,11 +427,18 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
         VALUES ($1, 'forged', repeat('a', 64), 'approved', 'forged-requester', 'forged-approver', now() + interval '1 minute')`, [north.tenantId]);
     });
     expect(insert.outcome).toBe('denied_permission');
+    // Seed a genuine pending approval through the administrator, then attempt the forged grant at runtime. The stored status is the evidence.
+    const approvalId = (await admin.query<{ id: string }>(
+      `INSERT INTO aegis.tool_approvals (tenant_id, tool_name, action_digest, status, requested_by, expires_at)
+       VALUES ($1, 'b16-probe', repeat('b', 64), 'pending', 'b16-requester', now() + interval '1 hour') RETURNING approval_id AS id`,
+      [north.tenantId])).rows[0]!.id;
+    expect(await adminCount('SELECT 1 FROM aegis.tool_approvals WHERE approval_id = $1 AND status = $2', [approvalId, 'pending'])).toBe(1);
     const update = await rawTxn(app, async (client) => {
       await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
-      return observe(client, "UPDATE aegis.tool_approvals SET status = 'approved' WHERE tenant_id = $1", [north.tenantId]);
+      return observe(client, "UPDATE aegis.tool_approvals SET status = 'approved', approved_by = 'forged-approver' WHERE approval_id = $1", [approvalId]);
     });
-    expect(['denied_permission', 'zero_rows', 'refused_guard']).toContain(update.outcome);
+    expect(update.outcome).not.toBe('allowed');
+    expect(await adminCount('SELECT 1 FROM aegis.tool_approvals WHERE approval_id = $1 AND status = $2', [approvalId, 'pending'])).toBe(1);
   });
 
   it('a cross-tenant operator cannot advance a north execution (state unchanged)', async () => {

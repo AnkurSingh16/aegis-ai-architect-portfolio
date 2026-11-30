@@ -7,8 +7,8 @@ import { applicationSigner, bindAuthority, boundRole, type AuthorityPurpose } fr
  * Authorization and case queries share one REPEATABLE READ transaction on one checked-out connection. Authority is established inside that
  * transaction: the application signs an assertion bound to this transaction, backend and login, and the database re-verifies it and reads
  * actual membership on every protected statement. No raw principal, tenant or access-mode setting grants access.
- * The transaction-local tenant setting below is kept only for remaining raw-setting policies outside this milestone's scope (B1.5). The
- * policies replaced in migration 028 do not read it.
+ * No transaction-local tenant setting is written here. Every authenticated application policy reads the verified grant (migrations 028 to
+ * 031). Raw tenant-setting policies remain only on agent, messaging and orchestrator tables, which no authenticated route uses (B1.6).
  */
 export async function withAuthenticatedTransaction<T>(pool: Pool, principal: VerifiedPrincipal,
   requestedTenant: string, permission: Permission, operation: (client: PoolClient) => Promise<T>): Promise<T> {
@@ -25,7 +25,6 @@ export async function withAuthenticatedTransaction<T>(pool: Pool, principal: Ver
     const role = await boundRole(client, purpose);
     // The database grants case_write only to operators; the application repeats the rule so that a mismatch fails closed here too.
     if (role === undefined || (purpose === 'case_write' && role !== 'operator')) throw new AuthorizationError(403);
-    await client.query("SELECT set_config('aegis.tenant_id', $1, true)", [tenantId]);
     const value = await operation(client);
     await client.query('COMMIT');
     return value;
