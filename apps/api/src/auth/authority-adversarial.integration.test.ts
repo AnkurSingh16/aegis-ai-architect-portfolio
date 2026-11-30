@@ -409,8 +409,7 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     const first = await requestApproval(executionId, token); // positive control: the live lease authorises a request
     expect(await approvalState(first)).toMatchObject({ status: 'pending', consumed: false });
     await sleep(2500);
-    expect(await refusedAs(() => requestApproval(executionId, token))).toMatch(/^(42501|    // The store checks recoverability in the same UPDATE, so the refusal is an outcome with no row moved, not an exception.
-    expect(await store.requeue(executionId, north.tenantId, 'b16-rec-operator', 'b16 recovery', new Date())).toEqual({ outcome: 'not_recoverable' });
+    expect(await refusedAs(() => requestApproval(executionId, token))).toMatch(/^(42501|P0001)$/);
     expect(await approvalCountFor(executionId)).toBe(1);
   }, 20_000);
 
@@ -1050,8 +1049,8 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     expect((await executionRow(executionId)).state).toBe('failed');
     // Revoke the starter; a recovery by another operator is refused because the starter no longer holds membership.
     await revokeWorkflowMember(admin, revocable, north.tenantId);
-    expect(await refusedAs(() => store.requeue(executionId, north.tenantId, 'b16-rec-operator', 'b16 recovery', new Date())))
-      .toMatch(/^(42501|P0001)$/);
+    // The store checks recoverability in the same UPDATE, so the refusal is an outcome with no row moved, not an exception.
+    expect(await store.requeue(executionId, north.tenantId, 'b16-rec-operator', 'b16 recovery', new Date())).toEqual({ outcome: 'not_recoverable' });
     expect(await executionRow(executionId)).toMatchObject({ state: 'failed', attempts: 1 });
   }, 30_000);
 });
