@@ -1352,13 +1352,13 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
   it('forged lease capability cannot advance an execution; state is unchanged', async () => {
     const before = await admin.query<{ state: string; attempts: number; version: number }>(
       'SELECT state, attempts, version FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
-    // The runtime login holds no UPDATE on state, so the forged write is refused by privilege before the lease is examined.
-    // The exact privilege message is asserted, so a missing row or a different refusal cannot satisfy this probe.
+    // The runtime login holds column UPDATE on state and version (migration 033 re-grant), so the write reaches the transition guard.
+    // A running attempt needs a live lease: the forged token is refused by the guard's lease check, with its exact message.
     const outcome = await rawAttempt(operator, 'workflow_drive', randomBytes(32).toString('base64'),
-      `UPDATE aegis.workflow_executions SET state = 'succeeded', version = version + 1 WHERE execution_id = $1 AND tenant_id = $2`,
-      [executionId, north.tenantId]);
+      `UPDATE aegis.workflow_executions SET state = 'running', attempts = attempts + 1, version = version + 1
+       WHERE execution_id = $1 AND tenant_id = $2`, [executionId, north.tenantId]);
     expect(outcome.code).toBe('42501');
-    expect(outcome.message).toMatch(/permission denied for table workflow_executions/);
+    expect(outcome.message).toMatch(/workflow attempt requires a valid lease/);
     const after = await admin.query<{ state: string; attempts: number; version: number }>(
       'SELECT state, attempts, version FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
     expect(after.rows[0]).toEqual(before.rows[0]);
@@ -1369,7 +1369,7 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
     const outcome = await rawAttempt(operator, 'workflow_drive', null,
       'UPDATE aegis.workflow_executions SET attempts = attempts + 1 WHERE execution_id = $1', [executionId]);
     expect(outcome.code).toBe('42501');
-    expect(outcome.message).toMatch(/permission denied for table workflow_executions/);
+    expect(outcome.message).toMatch(/attempt count changes only when an attempt starts/);
     const after = await admin.query<{ attempts: number }>('SELECT attempts FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
     expect(after.rows[0]).toEqual(before.rows[0]);
   });
@@ -1406,9 +1406,19 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
       return observe(client, `UPDATE aegis.workflow_executions SET state = 'cancelled', version = version + 1
         WHERE execution_id = $1`, [executionId]);
     });
-    // The outsider's statement is refused by privilege (no UPDATE on state). The tenant is not the cause here, so this probe does not
-    // isolate the tenant predicate; the tenant-isolation controls are the read and approval probes elsewhere in this file.
-    expect(outcome.outcome).toBe('denied_permission');
+    // The outsider's statement matches no row: the row-level policy hides the north execution from the south tenant. The row is genuine:
+    // the north operator reads it, and the outsider's own read of it returns nothing.
+    expect(outcome.outcome).toBe('zero_rows');
+    const northSees = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_read'));
+      return (await client.query<{ n: string }>('SELECT count(*)::text AS n FROM aegis.workflow_executions WHERE execution_id = $1', [executionId])).rows[0]!.n;
+    });
+    expect(northSees).toBe('1');
+    const outsiderSees = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, outsider, south.tenantId, 'workflow_read'));
+      return (await client.query<{ n: string }>('SELECT count(*)::text AS n FROM aegis.workflow_executions WHERE execution_id = $1', [executionId])).rows[0]!.n;
+    });
+    expect(outsiderSees).toBe('0');
     const after = await admin.query<{ state: string; version: number }>(
       'SELECT state, version FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
     expect(after.rows[0]).toEqual(before.rows[0]);
