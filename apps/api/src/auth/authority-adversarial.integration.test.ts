@@ -507,7 +507,7 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     const { executionId, token } = await startClaimed(before, owner, 5 * 60 * 1000);
     expect(await approvalState(await requestApproval(executionId, token))).toMatchObject({ status: 'pending' }); // positive control
     const restarted = createDurableStore(authorisedRunner(app, operator));
-    expect(restarted.leaseCapability(executionId, owner)).toBeUndefined();
+    expect(restarted.leaseCapability(executionId, owner) === undefined).toBe(true);
     expect(await refusedAs(() => requestApproval(executionId, randomBytes(32).toString('base64')))).toMatch(/^(42501|P0001)$/);
     expect(await approvalCountFor(executionId)).toBe(1);
     const columns = (await admin.query<{ column_name: string }>(
@@ -543,7 +543,7 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     const store = createDurableStore(authorisedRunner(app, operator));
     const owner = `b16-owner-${randomUUID()}`;
     const { executionId, token } = await startClaimed(store, owner, 5 * 60 * 1000);
-    expect(store.leaseCapability(executionId, `${owner}-other`)).toBeUndefined();
+    expect(store.leaseCapability(executionId, `${owner}-other`) === undefined).toBe(true);
     expect(await refusedAs(() => requestApproval(executionId, ''))).toMatch(/^(42501|P0001)$/);
     expect(await approvalCountFor(executionId)).toBe(0);
     await requestApproval(executionId, token); // positive control: the holder's own owner label and capability
@@ -1441,6 +1441,18 @@ describe('B1.6 write-probe positive controls (same statement or row, legitimate 
     // The requester rule is tested through the production decision path: the requester is refused as decider, the row stays pending.
     expect(await approvals.approve(approvalId, north.tenantId, operator)).toBe(false);
     expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
+    // The refusal above is the requester rule, not a missing grant: the requester holds the approval_decide grant in this session.
+    const decideClient = await app.connect();
+    try {
+      await decideClient.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      await presentAssertion(decideClient, await validToken(decideClient, operator, north.tenantId, 'approval_decide'));
+      const grant = await decideClient.query<{ n: string }>(
+        "SELECT count(*)::text AS n FROM aegis_authority.bound_grant('approval_decide') g WHERE g.tenant_id = $1", [north.tenantId]);
+      expect(Number(grant.rows[0]!.n)).toBeGreaterThan(0);
+    } finally {
+      await decideClient.query('ROLLBACK').catch(() => undefined);
+      decideClient.release();
+    }
 
     // Positive control: the same row is decided by a legitimate, different identity through the production path.
     expect(await approvals.approve(approvalId, north.tenantId, approver)).toBe(true);
@@ -1460,23 +1472,24 @@ describe('B1.6 write-probe positive controls (same statement or row, legitimate 
       'SELECT seq, state FROM aegis.workflow_checkpoints WHERE execution_id = $1 ORDER BY seq', [executionId])).rows;
     expect(await stored()).toEqual([{ seq: 1, state: 'running' }]);
 
-    const forgedInsert = await rawTxn(app, async (client) => {
-      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
-      return observe(client, `INSERT INTO aegis.workflow_checkpoints (execution_id, tenant_id, seq, state, attempts)
-        VALUES ($1, $2, 999, 'succeeded', 9)`, [executionId, north.tenantId]);
-    });
-    expect(forgedInsert.outcome).toBe('denied_permission');
-    const forgedUpdate = await rawTxn(app, async (client) => {
-      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
-      return observe(client, "UPDATE aegis.workflow_checkpoints SET state = 'succeeded' WHERE execution_id = $1 AND seq = 1", [executionId]);
-    });
-    expect(forgedUpdate.outcome).toBe('denied_permission');
+    // Privilege messages, not guard messages: the column INSERT grant and the table UPDATE grant are absent, and privilege is checked first.
+    const forgedInsert = await rawAttempt(operator, 'workflow_start', null,
+      `INSERT INTO aegis.workflow_checkpoints (execution_id, tenant_id, seq, state, attempts) VALUES ($1, $2, 999, 'succeeded', 9)`,
+      [executionId, north.tenantId]);
+    expect(forgedInsert.code).toBe('42501');
+    expect(forgedInsert.message).toMatch(/permission denied for table workflow_checkpoints/);
+    const forgedUpdate = await rawAttempt(operator, 'workflow_start', null,
+      "UPDATE aegis.workflow_checkpoints SET state = 'succeeded' WHERE execution_id = $1 AND seq = 1", [executionId]);
+    expect(forgedUpdate.code).toBe('42501');
+    expect(forgedUpdate.message).toMatch(/permission denied for table workflow_checkpoints/);
     expect(await stored()).toEqual([{ seq: 1, state: 'running' }]);
 
     // Catalogue positive control: the authority owner holds UPDATE on checkpoints and the runtime login does not, so the denial is privilege.
-    const grants = await admin.query<{ owner_update: boolean; app_update: boolean }>(
+    // The column-level INSERT grant is checked directly, because has_table_privilege does not see column grants.
+    const grants = await admin.query<{ owner_update: boolean; app_update: boolean; app_seq_insert: boolean }>(
       `SELECT has_table_privilege('aegis_authority_owner', 'aegis.workflow_checkpoints', 'UPDATE') AS owner_update,
-              has_table_privilege('aegis_app', 'aegis.workflow_checkpoints', 'UPDATE') AS app_update`);
-    expect(grants.rows[0]).toEqual({ owner_update: true, app_update: false });
+              has_table_privilege('aegis_app', 'aegis.workflow_checkpoints', 'UPDATE') AS app_update,
+              has_column_privilege('aegis_app', 'aegis.workflow_checkpoints', 'seq', 'INSERT') AS app_seq_insert`);
+    expect(grants.rows[0]).toEqual({ owner_update: true, app_update: false, app_seq_insert: false });
   }, 30_000);
 });
