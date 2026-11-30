@@ -1083,6 +1083,12 @@ describe('B1.6 agent event privileges (migration 037) and definer name resolutio
   const denied = (sql: string) => rawTxn(app, async (client) => observe(client, sql));
 
   it('the API login cannot call nextval on, read, or insert into the agent event tables (migration 037)', async () => {
+    // Catalogue check: the table privileges are absent. Migration 018 already removed them; migration 037 restates the removal.
+    const tablePrivileges = await runtimeRows<{ name: string; priv: string }>(`
+      SELECT t.name, p.priv FROM (VALUES ('aegis.agent_execution_events'), ('aegis.agent_message_events'), ('aegis.agent_outbox_actions')) AS t(name)
+        CROSS JOIN (VALUES ('SELECT'), ('INSERT')) AS p(priv)
+       WHERE has_table_privilege(current_user, t.name, p.priv)`);
+    expect(tablePrivileges).toEqual([]);
     expect((await denied("SELECT nextval('aegis.agent_execution_events_event_id_seq')")).outcome).toBe('denied_permission');
     expect((await denied("SELECT nextval('aegis.agent_message_events_event_id_seq')")).outcome).toBe('denied_permission');
     expect((await denied("SELECT nextval('aegis.agent_outbox_actions_action_id_seq')")).outcome).toBe('denied_permission');
@@ -1101,7 +1107,10 @@ describe('B1.6 agent event privileges (migration 037) and definer name resolutio
     }
   });
 
-  it('a temporary function named like a catalogue function cannot redirect a definer: the case audit timestamp is the database clock', async () => {
+  // Runtime observation only: with the current pins, a temporary function named like a catalogue function did not redirect the trigger's
+  // clock in this run. It does not by itself prove that the pin is required, and the test passes with the catalogue-first lookup alone.
+  // If the runtime login cannot create the temporary function, the test records that refusal instead (the "refused at creation" branch).
+  it('a temporary function named like a catalogue function does not redirect a definer in this run: the case audit timestamp is the database clock', async () => {
     const caseId = await withBoundTransaction(app, operator, north.tenantId, 'case_write', async (client) =>
       (await client.query<{ id: string }>(`INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, 'SYNTHETIC-GUIDANCE-003') RETURNING id`,
         [north.tenantId])).rows[0]!.id);
@@ -1198,7 +1207,7 @@ describe('B1.6 effective privilege matrix (runtime login, catalogue and privileg
        WHERE p.prosecdef AND n.nspname IN ('aegis', 'aegis_authority')`);
     // Six application-schema definers keep the pins they were created with, by decision. Each body refers to user objects only by
     // schema-qualified name; every other name resolves in pg_catalog, which is searched first. The pin "pg_catalog, aegis" is the standard
-    // checked at startup by orchestration/messaging/cancellation-authority.ts, and no runtime login can create objects in the aegis schema.
+    // checked at startup by orchestration/messaging/cancellation-authority.ts, and the API login cannot create objects in the aegis schema (tested for aegis_app only).
     // record_case_change pins pg_catalog only and references nothing else. The shadow probe below checks a temporary function does not
     // redirect a definer. This is an exact allowlist of known pins, not a pass: a changed pin or a new exception fails this probe.
     const known: Record<string, string> = {
