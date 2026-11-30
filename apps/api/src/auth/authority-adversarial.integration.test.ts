@@ -363,6 +363,184 @@ describe('B1.6 approval path through production workflow code (runtime identitie
   });
 });
 
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Classifies a database refusal. Resolves to the SQLSTATE; any other outcome, including success, fails the probe. */
+async function refusedAs(run: () => Promise<unknown>): Promise<'42501' | 'P0001'> {
+  try {
+    await run();
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code === '42501' || code === 'P0001') return code;
+    throw error;
+  }
+  throw new Error('expected the database to refuse, but it accepted the operation');
+}
+
+/** Starts an execution through the production store and claims it. Returns the capability in memory only; never logged. */
+async function startClaimed(store: ReturnType<typeof createDurableStore>, owner: string, leaseMs: number) {
+  const { executionId } = await store.createExecution(north.tenantId, `b16-life-${randomUUID()}`, 3, 'b16-lifecycle');
+  const now = new Date();
+  const claimed = await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + leaseMs));
+  if (claimed === null) throw new Error('claim unexpectedly returned no row');
+  const token = store.leaseCapability(executionId, owner);
+  if (typeof token !== 'string') throw new Error('claim did not record a capability');
+  return { executionId, claimed, token };
+}
+
+/** Requests an approval through the production approval store, presenting the given capability. */
+function requestApproval(executionId: string, leaseToken: string, identity: VerifiedIdentity = operator, tenantId = north.tenantId) {
+  return createPostgresApprovalStore(app).create({ tenantId, executionId, toolName: 'b16-life-tool', actionDigest: 'd'.repeat(64),
+    identity, expiresAt: new Date(Date.now() + 10 * 60 * 1000), leaseToken });
+}
+
+async function approvalCountFor(executionId: string): Promise<number> {
+  return adminCount('SELECT 1 FROM aegis.tool_approvals WHERE execution_id = $1', [executionId]);
+}
+
+async function capabilityCountFor(executionId: string): Promise<number> {
+  return adminCount('SELECT 1 FROM aegis_authority.workflow_lease_capabilities WHERE execution_id = $1', [executionId]);
+}
+
+describe('B1.6 lease capability lifecycle (production store, runtime identities, independent stored state)', () => {
+  it('wall-clock expiry: a capability that was valid is refused once its lease expires on the database clock', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const { executionId, token } = await startClaimed(store, `b16-expiry-${randomUUID()}`, 2000);
+    const first = await requestApproval(executionId, token); // positive control: the live lease authorises a request
+    expect(await approvalState(first)).toMatchObject({ status: 'pending', consumed: false });
+    await sleep(2500);
+    expect(await refusedAs(() => requestApproval(executionId, token))).toMatch(/^(42501|P0001)$/);
+    expect(await approvalCountFor(executionId)).toBe(1);
+  }, 20_000);
+
+  it('takeover by another owner: the earlier holder loses authority; the new holder holds the only live capability', async () => {
+    const storeA = createDurableStore(authorisedRunner(app, operator));
+    const storeB = createDurableStore(authorisedRunner(app, operator));
+    const a = await startClaimed(storeA, `b16-takeover-a-${randomUUID()}`, 2000);
+    await sleep(2500);
+    const ownerB = `b16-takeover-b-${randomUUID()}`;
+    const now = new Date();
+    expect(await storeB.claim(a.executionId, north.tenantId, ownerB, now, new Date(now.getTime() + 5 * 60 * 1000))).not.toBeNull();
+    const tokenB = storeB.leaseCapability(a.executionId, ownerB);
+    expect(typeof tokenB).toBe('string');
+    expect(await refusedAs(() => requestApproval(a.executionId, a.token))).toMatch(/^(42501|P0001)$/);
+    expect(await approvalCountFor(a.executionId)).toBe(0);
+    const approvalId = await requestApproval(a.executionId, tokenB!); // positive control: the new holder's capability is authoritative
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'pending' });
+    expect(await approvalCountFor(a.executionId)).toBe(1);
+  }, 20_000);
+
+  it('same-label takeover: a re-claim under the same owner label replaces the capability, and the old one has no authority', async () => {
+    const storeA = createDurableStore(authorisedRunner(app, operator));
+    const storeB = createDurableStore(authorisedRunner(app, operator));
+    const owner = `b16-same-${randomUUID()}`;
+    const a = await startClaimed(storeA, owner, 2000);
+    await sleep(2500);
+    const now = new Date();
+    expect(await storeB.claim(a.executionId, north.tenantId, owner, now, new Date(now.getTime() + 5 * 60 * 1000))).not.toBeNull();
+    const tokenB = storeB.leaseCapability(a.executionId, owner);
+    expect(typeof tokenB).toBe('string');
+    expect(tokenB).not.toBe(a.token);
+    expect(await refusedAs(() => requestApproval(a.executionId, a.token))).toMatch(/^(42501|P0001)$/);
+    expect(await approvalCountFor(a.executionId)).toBe(0);
+    const approvalId = await requestApproval(a.executionId, tokenB!); // positive control
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'pending' });
+  }, 20_000);
+
+  it('release: giving up the lease deletes its capability in the same statement, and the released token has no authority', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const owner = `b16-release-${randomUUID()}`;
+    const { executionId, claimed, token } = await startClaimed(store, owner, 5 * 60 * 1000);
+    const approvalId = await requestApproval(executionId, token); // positive control while the attempt holds the lease
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'pending' });
+    const now = new Date();
+    await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: claimed.version, state: 'retry_wait',
+      attempts: claimed.attempts, nextAttemptAt: new Date(now.getTime() + 60_000), lastErrorClass: 'retryable', keepLease: false,
+      leaseExpiresAt: now, now });
+    expect(await adminCount("SELECT 1 FROM aegis.workflow_executions WHERE execution_id = $1 AND state = 'retry_wait' AND lease_owner IS NULL",
+      [executionId])).toBe(1);
+    expect(await capabilityCountFor(executionId)).toBe(0);
+    expect(await refusedAs(() => requestApproval(executionId, token))).toMatch(/^(42501|P0001)$/);
+    expect(await approvalCountFor(executionId)).toBe(1);
+  }, 20_000);
+
+  it('rollback: a claim in a transaction that rolls back leaves no lease and no capability, and a later committed claim succeeds', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const { executionId } = await store.createExecution(north.tenantId, `b16-rollback-${randomUUID()}`, 3, 'b16-lifecycle');
+    const owner = `b16-rollback-owner-${randomUUID()}`;
+    let rolledBackToken = '';
+    const client = await app.connect();
+    try {
+      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_drive'));
+      const result = await client.query<{ r_lease_token: string }>('SELECT r_lease_token FROM aegis_authority.workflow_claim($1, $2, $3)',
+        [executionId, owner, 60_000]);
+      rolledBackToken = result.rows[0]?.r_lease_token ?? '';
+      expect(rolledBackToken.length).toBeGreaterThan(0); // the claim itself succeeded inside the transaction
+      await client.query('ROLLBACK');
+    } finally {
+      await client.query('ROLLBACK').catch(() => undefined);
+      client.release();
+    }
+    expect(await adminCount("SELECT 1 FROM aegis.workflow_executions WHERE execution_id = $1 AND state = 'pending' AND lease_owner IS NULL",
+      [executionId])).toBe(1);
+    expect(await capabilityCountFor(executionId)).toBe(0);
+    expect(await refusedAs(() => requestApproval(executionId, rolledBackToken))).toMatch(/^(42501|P0001)$/);
+    const now = new Date();
+    expect(await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 60_000))).not.toBeNull(); // positive control
+    expect(await capabilityCountFor(executionId)).toBe(1);
+  }, 20_000);
+
+  it('restart: a new store instance holds no capability, and the database stores only a digest of it', async () => {
+    const before = createDurableStore(authorisedRunner(app, operator));
+    const owner = `b16-restart-${randomUUID()}`;
+    const { executionId, token } = await startClaimed(before, owner, 5 * 60 * 1000);
+    expect(await approvalState(await requestApproval(executionId, token))).toMatchObject({ status: 'pending' }); // positive control
+    const restarted = createDurableStore(authorisedRunner(app, operator));
+    expect(restarted.leaseCapability(executionId, owner)).toBeUndefined();
+    expect(await refusedAs(() => requestApproval(executionId, randomBytes(32).toString('base64')))).toMatch(/^(42501|P0001)$/);
+    expect(await approvalCountFor(executionId)).toBe(1);
+    const columns = (await admin.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns WHERE table_schema = 'aegis_authority' AND table_name = 'workflow_lease_capabilities'`))
+      .rows.map((row) => row.column_name);
+    expect(columns.filter((name) => name.includes('token'))).toEqual(['token_digest']);
+  }, 20_000);
+
+  it('membership revocation: a revoked starter cannot consume an approved approval, and the approval stays unconsumed', async () => {
+    const revocable = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-life-revocable');
+    const approver = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-life-approver');
+    const store = createDurableStore(authorisedRunner(app, revocable));
+    const { executionId, token } = await startClaimed(store, `b16-revoke-${randomUUID()}`, 5 * 60 * 1000);
+    const approvalId = await requestApproval(executionId, token, revocable); // positive control before revocation
+    expect(await createPostgresApprovalStore(app).approve(approvalId, north.tenantId, approver)).toBe(true);
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', consumed: false });
+    await revokeWorkflowMember(admin, revocable, north.tenantId);
+    expect(await refusedOrFalse(() => createPostgresApprovalStore(app).consume({ approvalId, tenantId: north.tenantId, executionId,
+      toolName: 'b16-life-tool', actionDigest: 'd'.repeat(64), identity: revocable, leaseToken: token }))).toBeDefined();
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', consumed: false });
+  }, 20_000);
+
+  it('cross-tenant capability: a south principal cannot create an approval on a north execution with the north capability', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const { executionId, token } = await startClaimed(store, `b16-cross-${randomUUID()}`, 5 * 60 * 1000);
+    expect(await refusedAs(() => requestApproval(executionId, token, outsider, south.tenantId))).toMatch(/^(42501|P0001)$/);
+    expect(await approvalCountFor(executionId)).toBe(0);
+    await requestApproval(executionId, token); // positive control: the same capability works for its own tenant
+    expect(await approvalCountFor(executionId)).toBe(1);
+  }, 20_000);
+
+  it('wrong owner label: the store presents no capability to another owner, and an empty token is refused', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const owner = `b16-owner-${randomUUID()}`;
+    const { executionId, token } = await startClaimed(store, owner, 5 * 60 * 1000);
+    expect(store.leaseCapability(executionId, `${owner}-other`)).toBeUndefined();
+    expect(await refusedAs(() => requestApproval(executionId, ''))).toMatch(/^(42501|P0001)$/);
+    expect(await approvalCountFor(executionId)).toBe(0);
+    await requestApproval(executionId, token); // positive control: the holder's own owner label and capability
+    expect(await approvalCountFor(executionId)).toBe(1);
+  }, 20_000);
+});
+
 describe('B1.6 effective privilege catalogue (runtime role attributes, membership, definers, policies)', () => {
   it('the runtime login has no superuser, RLS bypass, role or database creation attributes', async () => {
     const attrs = await rawTxn(app, async (client) => (await client.query<{ rolsuper: boolean; rolbypassrls: boolean; rolcreaterole: boolean;
