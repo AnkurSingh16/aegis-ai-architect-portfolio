@@ -727,7 +727,9 @@ describe('B1.6 attempt-transition and workflow invariant matrix (migration 036 g
     expect(await store.requestCancel(executionId, north.tenantId, new Date(), 'b16-cancel-actor', 'cancel before run')).toBe('cancelled');
     const requeue = await rawAttempt(operator, 'workflow_requeue', null,
       "UPDATE aegis.workflow_executions SET state = 'retry_wait', version = version + 1, recovery_reason = 'b16' WHERE execution_id = $1", [executionId]);
-    expect(requeue.rows === 0 || /terminal|recovery/.test(requeue.message ?? '')).toBe(true);
+    // A terminal execution is refused by the guard's terminal check (migration 036), not by a missing row.
+    expect(requeue.code).toBe('42501');
+    expect(requeue.message).toMatch(/workflow execution is terminal/);
     expect(await executionRow(executionId)).toMatchObject({ state: 'cancelled' });
   }, 20_000);
 
@@ -1503,18 +1505,19 @@ describe('B1.6 write-probe positive controls (same statement or row, legitimate 
 });
 
 describe('B1.6 definer reachability and agent-event sequences (catalogue, explicit roles)', () => {
-  it('the runtime login can execute exactly the ten reviewed authority definers, and no definer of the application schema', async () => {
+  it('the runtime login can execute exactly eleven reviewed definers (ten authority, one migration-readiness read), and no definer of the application schema', async () => {
     // Head catalogue: 25 SECURITY DEFINER functions exist in aegis and aegis_authority. This set is the subset the runtime login may call.
     // Any new grant, PUBLIC grant or new definer that the runtime login can call fails this exact comparison.
     const executable = (await admin.query<{ fn: string }>(
       `SELECT n.nspname || '.' || p.proname AS fn FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-       WHERE n.nspname IN ('aegis', 'aegis_authority') AND p.prosecdef AND has_function_privilege('aegis_app', p.oid, 'EXECUTE')
+       WHERE n.nspname IN ('aegis', 'aegis_authority', 'aegis_migrations') AND p.prosecdef AND has_function_privilege('aegis_app', p.oid, 'EXECUTE')
        ORDER BY 1`)).rows.map((row) => row.fn);
+    // aegis_migrations.applied_versions (migration 014) is the readiness read of migration names; it is the one granted outside authority.
     expect(executable).toEqual([
       'aegis_authority.approval_consume', 'aegis_authority.approval_decide', 'aegis_authority.approval_request',
       'aegis_authority.bound_grant', 'aegis_authority.store_chunk_embedding', 'aegis_authority.take_rate_token',
       'aegis_authority.verify_assertion', 'aegis_authority.workflow_claim', 'aegis_authority.workflow_create_execution',
-      'aegis_authority.workflow_recoverable',
+      'aegis_authority.workflow_recoverable', 'aegis_migrations.applied_versions',
     ]);
     // The internal liveness helper and the trigger functions are not runtime-executable.
     const internal = await admin.query<{ n: number }>(
