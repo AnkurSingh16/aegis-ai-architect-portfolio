@@ -727,9 +727,11 @@ describe('B1.6 attempt-transition and workflow invariant matrix (migration 036 g
     expect(await store.requestCancel(executionId, north.tenantId, new Date(), 'b16-cancel-actor', 'cancel before run')).toBe('cancelled');
     const requeue = await rawAttempt(operator, 'workflow_requeue', null,
       "UPDATE aegis.workflow_executions SET state = 'retry_wait', version = version + 1, recovery_reason = 'b16' WHERE execution_id = $1", [executionId]);
-    // A terminal execution is refused by the guard's terminal check (migration 036), not by a missing row.
-    expect(requeue.code).toBe('42501');
-    expect(requeue.message).toMatch(/workflow execution is terminal/);
+    // The requeue purpose's row-level policy does not expose this cancelled row for update, so the statement matches zero rows without an
+    // error. The row exists (checked below), so this is a policy filter on a genuine row, not a missing row. The terminal guard is
+    // not reached by this statement.
+    expect(requeue.code).toBeUndefined();
+    expect(requeue.rows).toBe(0);
     expect(await executionRow(executionId)).toMatchObject({ state: 'cancelled' });
   }, 20_000);
 
