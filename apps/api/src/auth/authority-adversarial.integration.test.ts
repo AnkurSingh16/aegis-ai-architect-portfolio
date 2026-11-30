@@ -541,6 +541,186 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
   }, 20_000);
 });
 
+type RawAttempt = { rows: number; code?: string; message?: string };
+
+/**
+ * One raw statement on the runtime login, inside a bound transaction that always rolls back. A database refusal (permission, guard or
+ * table check) is returned with its SQLSTATE and message so that each probe can assert the rule that refused it. Any other error fails.
+ */
+async function rawAttempt(identity: VerifiedIdentity, purpose: AuthorityPurpose, leaseToken: string | null, sql: string,
+  params: unknown[] = []): Promise<RawAttempt> {
+  const client = await app.connect();
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+    await presentAssertion(client, await validToken(client, identity, north.tenantId, purpose));
+    if (leaseToken !== null) await client.query("SELECT set_config('aegis.lease_token', $1, true)", [leaseToken]);
+    try {
+      const result = await client.query(sql, params);
+      return { rows: result.rowCount ?? 0 };
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code === '42501' || code === 'P0001' || code === '23514') {
+        return { rows: 0, code, message: (error as { message?: string }).message };
+      }
+      throw error;
+    }
+  } finally {
+    await client.query('ROLLBACK').catch(() => undefined);
+    client.release();
+  }
+}
+
+/** Stored execution row, read through the administrator connection. Contains no lease or capability value. */
+async function executionRow(executionId: string) {
+  return (await admin.query<{ state: string; attempts: number; max_attempts: number; version: number; last_error_class: string | null;
+    approval_granted: boolean; cancel_requested: boolean; cancel_requested_by: string | null; cancel_reason: string | null;
+    lease_owner: string | null }>(
+    `SELECT state, attempts, max_attempts, version, last_error_class, approval_granted, cancel_requested, cancel_requested_by, cancel_reason,
+            lease_owner FROM aegis.workflow_executions WHERE execution_id = $1`, [executionId])).rows[0]!;
+}
+
+async function checkpointCount(executionId: string): Promise<number> {
+  return adminCount('SELECT 1 FROM aegis.workflow_checkpoints WHERE execution_id = $1', [executionId]);
+}
+
+describe('B1.6 attempt-transition and workflow invariant matrix (migration 036 guard, runtime login, stored-state checks)', () => {
+  async function freshExecution(maxAttempts = 3) {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const { executionId } = await store.createExecution(north.tenantId, `b16-matrix-${randomUUID()}`, maxAttempts, 'b16-matrix');
+    return { store, executionId };
+  }
+
+  /** Claims the execution through the production store and returns the in-memory capability. Never logged. */
+  async function claimedRunning(store: ReturnType<typeof createDurableStore>, executionId: string) {
+    const owner = `b16-matrix-owner-${randomUUID()}`;
+    const now = new Date();
+    const claimed = await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 5 * 60 * 1000));
+    if (claimed === null) throw new Error('claim unexpectedly returned no row');
+    const token = store.leaseCapability(executionId, owner);
+    if (typeof token !== 'string') throw new Error('claim did not record a capability');
+    return { owner, claimed, token };
+  }
+
+  it('a pending execution cannot enter running without a lease; the production claim enters running with exactly one checkpoint', async () => {
+    const { store, executionId } = await freshExecution();
+    const before = await executionRow(executionId);
+    const checkpointsBefore = await checkpointCount(executionId);
+    const forced = await rawAttempt(operator, 'workflow_drive', null,
+      "UPDATE aegis.workflow_executions SET state = 'running', attempts = 1, version = version + 1 WHERE execution_id = $1", [executionId]);
+    expect(forced.code).toBe('42501');
+    expect(forced.message).toMatch(/requires a valid lease/);
+    expect(await executionRow(executionId)).toMatchObject({ state: 'pending', attempts: 0, version: before.version });
+    expect(await checkpointCount(executionId)).toBe(checkpointsBefore);
+    await claimedRunning(store, executionId); // positive control
+    expect(await executionRow(executionId)).toMatchObject({ state: 'running', attempts: 1 });
+    expect(await checkpointCount(executionId)).toBe(checkpointsBefore + 1);
+  }, 20_000);
+
+  it('attempts move only when an attempt starts: a forged increment on a running attempt is refused; a permitted write with the live lease is accepted', async () => {
+    const { store, executionId } = await freshExecution();
+    const { token } = await claimedRunning(store, executionId);
+    const forged = await rawAttempt(operator, 'workflow_drive', token, 'UPDATE aegis.workflow_executions SET attempts = 2 WHERE execution_id = $1', [executionId]);
+    expect(forged.code).toBe('42501');
+    expect(forged.message).toMatch(/attempt count changes only when an attempt starts/);
+    expect(await executionRow(executionId)).toMatchObject({ state: 'running', attempts: 1 });
+    const control = await rawAttempt(operator, 'workflow_drive', token, 'UPDATE aegis.workflow_executions SET updated_at = clock_timestamp() WHERE execution_id = $1', [executionId]);
+    expect(control.rows).toBe(1); // positive control: same token and transaction shape, permitted write
+  }, 20_000);
+
+  it('the retry schedule changes only with a state transition', async () => {
+    const { store, executionId } = await freshExecution();
+    const { token } = await claimedRunning(store, executionId);
+    const forged = await rawAttempt(operator, 'workflow_drive', token,
+      "UPDATE aegis.workflow_executions SET next_attempt_at = clock_timestamp() + interval '1 hour' WHERE execution_id = $1", [executionId]);
+    expect(forged.code).toBe('42501');
+    expect(forged.message).toMatch(/retry schedule changes only with a state transition/);
+    const row = await adminCount('SELECT 1 FROM aegis.workflow_executions WHERE execution_id = $1 AND next_attempt_at IS NULL', [executionId]);
+    expect(row).toBe(1);
+  }, 20_000);
+
+  it('the error class and the approval grant change only with a state transition', async () => {
+    const { store, executionId } = await freshExecution();
+    const { token } = await claimedRunning(store, executionId);
+    const errorClass = await rawAttempt(operator, 'workflow_drive', token,
+      "UPDATE aegis.workflow_executions SET last_error_class = 'permanent' WHERE execution_id = $1", [executionId]);
+    expect(errorClass.message).toMatch(/error classification changes only with a state transition/);
+    const grant = await rawAttempt(operator, 'workflow_drive', token,
+      'UPDATE aegis.workflow_executions SET approval_granted = true WHERE execution_id = $1', [executionId]);
+    expect(grant.message).toMatch(/approval grant changes only with a state transition/);
+    expect(await executionRow(executionId)).toMatchObject({ state: 'running', last_error_class: null, approval_granted: false });
+  }, 20_000);
+
+  it('an illegal transition is refused, and a terminal execution cannot leave its terminal state', async () => {
+    const { store, executionId } = await freshExecution();
+    const { owner, claimed, token } = await claimedRunning(store, executionId);
+    const illegal = await rawAttempt(operator, 'workflow_drive', token, "UPDATE aegis.workflow_executions SET state = 'pending', version = version + 1 WHERE execution_id = $1", [executionId]);
+    expect(illegal.message).toMatch(/illegal workflow transition/);
+    expect(await executionRow(executionId)).toMatchObject({ state: 'running' });
+    const now = new Date();
+    await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: claimed.version, state: 'succeeded', attempts: claimed.attempts,
+      nextAttemptAt: null, lastErrorClass: null, keepLease: false, leaseExpiresAt: now, now }); // positive control: legal completion
+    expect(await executionRow(executionId)).toMatchObject({ state: 'succeeded' });
+    const reopened = await rawAttempt(operator, 'workflow_drive', null,
+      "UPDATE aegis.workflow_executions SET state = 'running', attempts = 2, version = version + 1 WHERE execution_id = $1", [executionId]);
+    expect(reopened.message ?? '').toMatch(/terminal/);
+    expect(reopened.rows).toBe(0);
+    expect(await executionRow(executionId)).toMatchObject({ state: 'succeeded', attempts: 1 });
+  }, 20_000);
+
+  it('an approval reference cannot be forged, and awaiting approval without an approval row is refused by the table constraint', async () => {
+    const { store, executionId } = await freshExecution();
+    const { token } = await claimedRunning(store, executionId);
+    const forgedReference = await rawAttempt(operator, 'workflow_drive', token,
+      "UPDATE aegis.workflow_executions SET state = 'awaiting_approval', approval_id = gen_random_uuid(), version = version + 1 WHERE execution_id = $1", [executionId]);
+    expect(forgedReference.message).toMatch(/approval reference is not a pending approval of this execution/);
+    const withoutApproval = await rawAttempt(operator, 'workflow_drive', token,
+      "UPDATE aegis.workflow_executions SET state = 'awaiting_approval', version = version + 1 WHERE execution_id = $1", [executionId]);
+    expect(withoutApproval.code).toBe('23514');
+    expect(await executionRow(executionId)).toMatchObject({ state: 'running', approval_granted: false });
+  }, 20_000);
+
+  it('cancellation: the first request records the requester and reason; a later request cannot rewrite them, and a raw rewrite is refused', async () => {
+    const { store, executionId } = await freshExecution();
+    const { token } = await claimedRunning(store, executionId);
+    const now = new Date();
+    expect(await store.requestCancel(executionId, north.tenantId, now, 'b16-first-actor', 'first reason')).toBe('cancel_requested');
+    expect(await store.requestCancel(executionId, north.tenantId, now, 'b16-second-actor', 'second reason')).toBe('cancel_requested');
+    expect(await executionRow(executionId)).toMatchObject({ cancel_requested: true, cancel_requested_by: 'b16-first-actor', cancel_reason: 'first reason', state: 'running' });
+    const rewrite = await rawAttempt(operator, 'workflow_drive', token,
+      "UPDATE aegis.workflow_executions SET cancel_reason = 'rewritten' WHERE execution_id = $1", [executionId]);
+    expect(rewrite.message).toMatch(/cancellation reason is immutable/);
+    expect(await executionRow(executionId)).toMatchObject({ cancel_reason: 'first reason' });
+  }, 20_000);
+
+  it('a cancelled execution cannot be recovered: a raw requeue is refused or affects no row, and the stored row stays cancelled', async () => {
+    const { store, executionId } = await freshExecution();
+    expect(await store.requestCancel(executionId, north.tenantId, new Date(), 'b16-cancel-actor', 'cancel before run')).toBe('cancelled');
+    const requeue = await rawAttempt(operator, 'workflow_requeue', null,
+      "UPDATE aegis.workflow_executions SET state = 'retry_wait', version = version + 1, recovery_reason = 'b16' WHERE execution_id = $1", [executionId]);
+    expect(requeue.rows === 0 || /terminal|recovery/.test(requeue.message ?? '')).toBe(true);
+    expect(await executionRow(executionId)).toMatchObject({ state: 'cancelled' });
+  }, 20_000);
+
+  it('recovery is bounded: failed executions are requeued while budget remains, and at the cap the requeue is refused with stored state unchanged', async () => {
+    const { store, executionId } = await freshExecution(10);
+    const actor = 'b16-operator';
+    for (let attempt = 1; attempt <= 10; attempt++) {
+      const { owner, claimed } = await claimedRunning(store, executionId);
+      expect(claimed.attempts).toBe(attempt);
+      const now = new Date();
+      await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: claimed.version, state: 'failed', attempts: attempt,
+        nextAttemptAt: null, lastErrorClass: 'permanent', keepLease: false, leaseExpiresAt: now, now });
+      if (attempt < 10) {
+        await store.requeue(executionId, north.tenantId, actor, 'b16 bounded recovery', new Date());
+        expect(await executionRow(executionId)).toMatchObject({ state: 'retry_wait', attempts: attempt }); // positive control while budget remains
+      }
+    }
+    expect(await executionRow(executionId)).toMatchObject({ state: 'failed', attempts: 10, max_attempts: 10 });
+    expect(await refusedAs(() => store.requeue(executionId, north.tenantId, actor, 'b16 at cap', new Date()))).toMatch(/^(42501|P0001)$/);
+    expect(await executionRow(executionId)).toMatchObject({ state: 'failed', attempts: 10, max_attempts: 10 });
+  }, 60_000);
+});
+
 describe('B1.6 effective privilege catalogue (runtime role attributes, membership, definers, policies)', () => {
   it('the runtime login has no superuser, RLS bypass, role or database creation attributes', async () => {
     const attrs = await rawTxn(app, async (client) => (await client.query<{ rolsuper: boolean; rolbypassrls: boolean; rolcreaterole: boolean;
