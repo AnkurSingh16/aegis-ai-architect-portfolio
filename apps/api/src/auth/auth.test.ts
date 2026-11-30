@@ -265,7 +265,8 @@ describe('authorization transaction boundaries', () => {
     expect(String(query.mock.calls[1][0])).toContain('pg_current_xact_id');
     expect(query.mock.calls[2]).toEqual([expect.stringContaining("'aegis.assertion'"), [expect.any(String)]]);
     expect(query.mock.calls[3]).toEqual([expect.stringContaining('bound_grant'), ['case_read']]);
-    expect(query.mock.calls[4]).toEqual([expect.stringContaining("'aegis.tenant_id'"), [tenant]]);
+    // B1.6: the authenticated transaction no longer writes the raw tenant setting. Authority comes only from the verified grant.
+    expect(query.mock.calls.some(([sql]) => String(sql).includes('aegis.tenant_id'))).toBe(false);
     expect(query).toHaveBeenLastCalledWith('COMMIT'); expect(release).toHaveBeenCalledWith(false);
   });
   it('rejects insufficient scope before acquiring a database connection', async () => {

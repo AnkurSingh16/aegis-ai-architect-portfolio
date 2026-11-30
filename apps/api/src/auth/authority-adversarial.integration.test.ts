@@ -314,18 +314,19 @@ describe('B1.6 effective privilege catalogue (runtime role attributes, membershi
   it('inventory: every row-level policy that reads the raw tenant setting and applies to aegis_app or PUBLIC (open F3 items, see ENGINEERING-CONTINUATION)', async () => {
     // Catalogue inventory. A policy with no TO clause is recorded under roles {public}. The expected set is the open inventory from the
     // migrations (009, 016, 017, 018). Any change in this set must be reviewed and this list updated with evidence.
+    // Migrations 018, 021, 022 and 028 re-targeted the agent raw policies with ALTER POLICY ... TO, so they no longer apply to aegis_app.
     const rows = await admin.query<{ tablename: string; policyname: string; roles: string[] }>(`
       SELECT tablename, policyname, roles FROM pg_policies
       WHERE schemaname = 'aegis' AND (coalesce(qual, '') LIKE '%aegis.tenant_id%' OR coalesce(with_check, '') LIKE '%aegis.tenant_id%')
-        AND (roles @> ARRAY['aegis_app']::name[] OR roles @> ARRAY['public']::name[])
       ORDER BY tablename, policyname`);
-    const found = rows.rows.map((row) => `${row.tablename}.${row.policyname}`);
-    // Migrations 029 to 031 retired the chunk-embedding raw policies; they must not reappear.
-    expect(found).not.toContain('chunk_embeddings.chunk_embedding_tenant_read');
-    expect(found).not.toContain('chunk_embeddings.chunk_embedding_tenant_insert');
-    // The raw policies that remain are open F3/F4 items. They are listed so that any change is noticed.
-    expect(found).toEqual(expect.arrayContaining(['agent_outbox.agent_outbox_tenant_read']));
-    expect(found).toEqual(expect.arrayContaining(['agent_executions.agent_execution_tenant_read']));
+    expect(rows.rows.length).toBeGreaterThan(0);
+    const runtimeRoles = ['aegis_app', 'aegis_gateway', 'public'];
+    const onRuntime = rows.rows.filter((row) => row.roles.some((role) => runtimeRoles.includes(role)));
+    expect(onRuntime.map((row) => `${row.tablename}.${row.policyname}`)).toEqual([]);
+    // Migrations 029 to 031 retired the chunk-embedding raw policies; they must not reappear on any role.
+    expect(rows.rows.map((row) => `${row.tablename}.${row.policyname}`)).not.toContain('chunk_embeddings.chunk_embedding_tenant_read');
+    // Remaining raw-setting policies belong to distributed workload roles (orchestrator, operator, retrieval, fixture, ingestion). They are
+    // separately scoped as F4, F2 and F7 and are not closed by F3.
   });
 });
 
