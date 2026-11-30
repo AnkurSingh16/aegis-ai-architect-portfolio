@@ -1432,12 +1432,14 @@ describe('B1.6 write-probe positive controls (same statement or row, legitimate 
       identity: operator, expiresAt: new Date(now.getTime() + 10 * 60 * 1000), leaseToken: token! });
     expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
 
-    // Decision by the requester, on the genuine row, under the decider purpose (approval_decide): the transition guard refuses the
-    // requester as decider. Asserting the guard's own message separates this rule from a wrong-purpose or privilege denial.
+    // Direct write by the runtime login: the login holds no table UPDATE on approvals, so the denial is privilege and no guard runs.
     const forged = await rawAttempt(operator, 'approval_decide', null,
       "UPDATE aegis.tool_approvals SET status = 'approved', approved_by = 'forged-approver' WHERE approval_id = $1", [approvalId]);
     expect(forged.code).toBe('42501');
-    expect(forged.message).toMatch(/tool approval decider refused/);
+    expect(forged.message).toMatch(/permission denied for table tool_approvals/);
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
+    // The requester rule is tested through the production decision path: the requester is refused as decider, the row stays pending.
+    expect(await approvals.approve(approvalId, north.tenantId, operator)).toBe(false);
     expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
 
     // Positive control: the same row is decided by a legitimate, different identity through the production path.
