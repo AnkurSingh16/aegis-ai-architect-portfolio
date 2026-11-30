@@ -87,7 +87,7 @@ describe('migration 025 and cancellation authority validation on disposable data
     expect(row.attempts).toBe(0);
     expect(row.generation).toBe('0');
     const versions = await db.pool.query<{ version: string }>('SELECT version FROM aegis_migrations.versions ORDER BY version DESC LIMIT 1');
-    expect(versions.rows[0].version).toBe('036_workflow_approval_wait_from_claim.sql');
+    expect(versions.rows[0].version).toBe('037_api_login_agent_event_privileges.sql');
   }, 120000);
 
   it('upgrade from the 025 baseline with retry state: attempts, schedule and history are preserved, and the generation starts at zero', async () => {

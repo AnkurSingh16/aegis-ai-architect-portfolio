@@ -89,11 +89,11 @@ describe('migration 016 on disposable databases', () => {
     expect(await migrateDatabase(db.url, appPassword, ingestPassword)).toBe(22);
     expect(await migrateDatabase(db.url, appPassword, ingestPassword)).toBe(0);
     const versions = await pool.query<{ version: string }>('SELECT version FROM aegis_migrations.versions ORDER BY version');
-    expect(versions.rows.slice(-21).map((row) => row.version)).toEqual(['016_agent_execution_state.sql', '017_transactional_messaging.sql',
+    expect(versions.rows.slice(-22).map((row) => row.version)).toEqual(['016_agent_execution_state.sql', '017_transactional_messaging.sql',
       '018_workload_database_identity.sql', '019_intake_identity_fix.sql', '020_remove_fixture_rls_bypass.sql',
       '021_tenant_bound_participant_access.sql', '022_messaging_provenance_and_audit.sql', '023_cancellation_enforcement.sql',
       '024_orchestrator_owned_cancellation.sql', '025_cancellation_retry_and_fairness.sql', '026_cancellation_scheduling_generation.sql',
-      '027_cryptographic_authority_foundation.sql', '028_verified_authority_enforcement.sql', '029_verified_authority_corrections.sql', '030_verified_authority_gateway_events.sql', '031_verified_authority_remediation.sql', '032_verified_authority_least_privilege.sql', '033_workflow_approval_rate_limit_authority.sql', '034_workflow_authority_integrity.sql', '035_workflow_capability_binding.sql', '036_workflow_approval_wait_from_claim.sql']);
+      '027_cryptographic_authority_foundation.sql', '028_verified_authority_enforcement.sql', '029_verified_authority_corrections.sql', '030_verified_authority_gateway_events.sql', '031_verified_authority_remediation.sql', '032_verified_authority_least_privilege.sql', '033_workflow_approval_rate_limit_authority.sql', '034_workflow_authority_integrity.sql', '035_workflow_capability_binding.sql', '036_workflow_approval_wait_from_claim.sql', '037_api_login_agent_event_privileges.sql']);
     await pool.end();
   });
 

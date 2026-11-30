@@ -775,10 +775,24 @@ async function waitForBlocked(count: number): Promise<void> {
       // Diagnostics only: session states and wait events, never statement parameters or any capability value.
       const sessions = (await admin.query<{ state: string; wait: string | null; query: string }>(
         `SELECT state, wait_event_type AS wait, left(regexp_replace(query, '\\s+', ' ', 'g'), 60) AS query FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`)).rows;
-      throw new Error(`expected ${count} statements queued on a lock, saw ${blocked}; sessions: ${JSON.stringify(sessions)}`);
+      throw new Error(`expected ${count} statements queued on a lock, saw ${blocked}; sessions: ${JSON.stringify(sessions)}; racing: ${JSON.stringify(racingStates)}`);
     }
     await sleep(50);
   }
+}
+
+/** How each racing operation settled, so that a lock-wait diagnostic can say whether it ever reached the database. Codes only, no values. */
+const racingStates: Record<string, string> = {};
+
+function tracked<T>(label: string, promise: Promise<T>): Promise<T> {
+  racingStates[label] = 'pending';
+  return promise.then(
+    (value) => { racingStates[label] = 'resolved'; return value; },
+    (error: { code?: string; message?: string }) => {
+      racingStates[label] = `rejected:${error.code ?? 'no-code'}:${(error.message ?? '').slice(0, 60)}`;
+      throw error;
+    },
+  );
 }
 
 /** Classifies a racing operation. Only a database refusal (42501, P0001) or serialization failure (40001) is accepted as a refusal. */
@@ -939,7 +953,7 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     let consumption: 'ok' | 'false' | 'refused';
     try {
       const now = new Date();
-      const second = storeB.claim(a.executionId, north.tenantId, ownerB, now, new Date(now.getTime() + 5 * 60 * 1000));
+      const second = tracked('takeover', storeB.claim(a.executionId, north.tenantId, ownerB, now, new Date(now.getTime() + 5 * 60 * 1000)));
       await waitForBlocked(1);
       await sleep(2500); // the takeover's eligibility check runs after the lock and needs A's lease to have expired
       const first = classifyRace(approvals.consume({ approvalId, tenantId: north.tenantId, executionId: a.executionId, toolName: 'b16-life-tool',
@@ -981,9 +995,9 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     let requeueOutcome: unknown;
     let claimResult: unknown;
     try {
-      const requeue = store.requeue(executionId, north.tenantId, 'b16-requeue-operator', 'b16 requeue race', new Date());
+      const requeue = tracked('requeue', store.requeue(executionId, north.tenantId, 'b16-requeue-operator', 'b16 requeue race', new Date()));
       await waitForBlocked(1);
-      const claim = store.claim(executionId, north.tenantId, owner2, new Date(), new Date(Date.now() + 5 * 60 * 1000));
+      const claim = tracked('claim', store.claim(executionId, north.tenantId, owner2, new Date(), new Date(Date.now() + 5 * 60 * 1000)));
       await waitForBlocked(2);
       await lock.release();
       [requeueOutcome, claimResult] = await Promise.all([requeue, claim]);
@@ -1050,7 +1064,8 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     // Revoke the starter; a recovery by another operator is refused because the starter no longer holds membership.
     await revokeWorkflowMember(admin, revocable, north.tenantId);
     // The store checks recoverability in the same UPDATE, so the refusal is an outcome with no row moved, not an exception.
-    expect(await store.requeue(executionId, north.tenantId, 'b16-rec-operator', 'b16 recovery', new Date())).toEqual({ outcome: 'not_recoverable' });
+    const recoverer = createDurableStore(authorisedRunner(app, operator)); // a different, still-authorised operator
+    expect(await recoverer.requeue(executionId, north.tenantId, 'b16-rec-operator', 'b16 recovery', new Date())).toEqual({ outcome: 'not_recoverable' });
     expect(await executionRow(executionId)).toMatchObject({ state: 'failed', attempts: 1 });
   }, 30_000);
 });
