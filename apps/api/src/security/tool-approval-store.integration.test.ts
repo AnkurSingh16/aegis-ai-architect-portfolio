@@ -119,10 +119,9 @@ describe('tool approvals in real PostgreSQL', () => {
     // Moving consumed back to approved is refused by the transition trigger, whichever role attempts it.
     await expect(admin.query("UPDATE aegis.tool_approvals SET status = 'approved' WHERE approval_id = $1", [id]))
       .rejects.toThrow(/illegal tool approval transition/);
-    // Through the application role the consumed row is not even updatable: no row matches, and the stored status is unchanged.
-    const updated = await authorisedRunner(pool, requester)(tenantA, 'workflow_drive', (client) =>
-      client.query("UPDATE aegis.tool_approvals SET status = 'approved' WHERE approval_id = $1", [id]));
-    expect(updated.rowCount).toBe(0);
+    // Through the application role there is no UPDATE privilege on approvals at all (migration 034): the statement is refused.
+    await expect(authorisedRunner(pool, requester)(tenantA, 'workflow_drive', (client) =>
+      client.query("UPDATE aegis.tool_approvals SET status = 'approved' WHERE approval_id = $1", [id]))).rejects.toMatchObject({ code: '42501' });
     expect((await admin.query<{ status: string }>('SELECT status FROM aegis.tool_approvals WHERE approval_id = $1', [id])).rows[0]!.status).toBe('consumed');
   });
 });

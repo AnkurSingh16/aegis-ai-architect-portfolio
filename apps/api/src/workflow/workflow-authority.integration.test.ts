@@ -564,6 +564,11 @@ describe('B1.5 remediation (migration 034): attempt leases, approval mutation an
     // A guessed owner string has no capability in its store.
     await expect(store.transition({ executionId, tenantId: north.tenantId, owner: 'holder-guess', expectedVersion: 0, state: 'running',
       attempts: 1, nextAttemptAt: null, lastErrorClass: null, keepLease: true, leaseExpiresAt: new Date(now.getTime() + FAR), now }))
+      .rejects.toBeInstanceOf(StaleLeaseError);
+    // A store that never claimed holds no capability: the database refuses it even under the holder's own label.
+    const bare = createDurableStore(authorisedRunner(app, fixture.starter));
+    await expect(bare.transition({ executionId, tenantId: north.tenantId, owner: 'holder-real', expectedVersion: 0, state: 'running',
+      attempts: 1, nextAttemptAt: null, lastErrorClass: null, keepLease: true, leaseExpiresAt: new Date(now.getTime() + FAR), now }))
       .rejects.toMatchObject({ code: '42501' });
     // Caller-controlled setting substitution by the same principal's SQL: refused.
     await expect(asPrincipal(fixture.starter, north.tenantId, 'workflow_drive', async (client) => {

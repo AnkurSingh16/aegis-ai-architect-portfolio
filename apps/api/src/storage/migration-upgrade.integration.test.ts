@@ -199,6 +199,7 @@ const baselines = [
   ['032', '032_verified_authority_least_privilege.sql'],
   ['033', '033_workflow_approval_rate_limit_authority.sql'],
   ['034', '034_workflow_authority_integrity.sql'],
+  ['035', '035_workflow_capability_binding.sql'],
 ] as const;
 
 describe.each(baselines)('explicit upgrade from migration %s to the head', (label, file) => {
@@ -232,7 +233,7 @@ describe.each(baselines)('explicit upgrade from migration %s to the head', (labe
       .toEqual([{ principal_ref: historicalRef }]);
     expect((await db.pool.query<{ latest: string }>(
       'SELECT version AS latest FROM aegis_migrations.versions ORDER BY version DESC LIMIT 1')).rows[0].latest)
-      .toBe('035_workflow_capability_binding.sql');
+      .toBe('036_workflow_approval_wait_from_claim.sql');
     await expectHeadPrivileges(db.pool);
     await expectWorkflowHeadPrivileges(db.pool);
 
