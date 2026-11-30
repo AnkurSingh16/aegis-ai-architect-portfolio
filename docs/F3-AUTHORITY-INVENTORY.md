@@ -156,7 +156,7 @@ record. The orchestrator, ingestion and fixture rows stay open.
 
 ## B1.6 status pointer (in progress)
 
-B1.6 is not closed. Its latest exact-head implementation evidence is `6c33ce24be8169150e0c70e1bdcc0cf7e5356599` (CI run 46469899885,
+B1.6 is not closed. Its latest exact-head implementation evidence is `f80c9172f24641cba1ba0b1e6aa8ca165ad579cc` (CI run 46480901428,
 success): PostgreSQL 617 passed and 11 skipped; adversarial file 76 tests. Migration 037 revokes the API login's `USAGE` on three agent event
 identity sequences; its table revokes restate migration 018, which had already removed those table privileges. The six `SECURITY DEFINER`
 search-path exceptions and the reasons for retaining them are in `docs/F3-B1-6-QUALIFICATION.md`. The authority rows above that concern

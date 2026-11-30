@@ -10,10 +10,11 @@ This document records only what has been run in CI on an exact head. Items marke
 | --- | --- |
 | Qualified B1.5 implementation | `cadec797d98d1d70af4e5ef5363aa262c9ee11b7` (run 46359804680, job 141652170755, success) |
 | B1.5 documentation | `f603208ed273641d149340836765419a1df5ddfa` (run 46360436880, success) |
-| Latest exact-head B1.6 implementation evidence | `049569d6c9c71b3c7ef75e932658228ad6425ef6` (run 46478359881, success) |
-| PostgreSQL step at `049569d` | 619 passed, 11 skipped (the original environment-gated skips), 0 failed (raw log, PostgreSQL `Tests` line) |
-| Adversarial file at `049569d` | `apps/api/src/auth/authority-adversarial.integration.test.ts`: 78 tests, all passing |
-| API unit and web at `049569d` | API 122 files and 1,187 tests passed; web 6 files and 75 tests passed |
+| Latest exact-head B1.6 implementation evidence | `f80c9172f24641cba1ba0b1e6aa8ca165ad579cc` (run 46480901428, success) |
+| PostgreSQL step at `f80c917` | 619 passed, 11 skipped (the original environment-gated skips), 0 failed (raw log, PostgreSQL `Tests` line) |
+| Adversarial file at `f80c917` | `apps/api/src/auth/authority-adversarial.integration.test.ts`: 78 tests, all passing |
+| API unit and web at `f80c917` | API 122 files and 1,187 tests passed; web 6 files and 75 tests passed |
+| Final review scope | read-only `aegis-security-reviewer` on the whole B1.6 diff at `049569d` (see the review section). Changes after `049569d` are test-only and are verified by CI at `f80c917`; they are not yet re-reviewed |
 | Build, whitespace, Terraform at `049569d` | `npm run build` ran; `git diff --check` passed; `terraform validate` reported "Success! The configuration is valid."; the coverage step is part of the passing job |
 | Documentation head | `df464ff` (run 46470912195, success) |
 
@@ -43,7 +44,9 @@ Exact-head runs at B1.6 (none of the failed ones is evidence):
 | `6c33ce2` | 46469899885 | success | review-driven test fixes (requester decider grant shown; checkpoint denials pinned; capability absence as a boolean) |
 | `df464ff` | 46470912195 | success | docs-only |
 | `003731c` | 46477354688 | failure | exact expectations for the invariant probes: three assumed a privilege denial that the runtime login does not get; corrected in `049569d`. Not evidence |
-| `049569d` | 46478359881 | success | exact guard messages (lease check, attempt-count guard); cross-tenant write matches no row, shown by reads as north and south. Current exact head with passing CI |
+| `049569d` | 46478359881 | success | exact guard messages (lease check, attempt-count guard); cross-tenant write matches no row, shown by reads as north and south |
+| `36db4f4` | 46479725445 | failure | included the migration-readiness definer in the executable list; the requeue expectation assumed the terminal guard. Not evidence |
+| `f80c917` | 46480901428 | success | the readiness definer is asserted; the cancelled-row requeue is asserted as a zero-row policy filter on an existing row. Current exact head with passing CI |
 
 Superseded and not evidence: `1518ead`, `a655d42`, `c1c51ef`, `937ed43`, and every failed head above.
 
@@ -84,10 +87,10 @@ Columns: owner and search_path are from the head catalogue. "Runtime EXEC" is th
 | `aegis_authority.gateway_cancel_event()` | aegis_authority_owner | pg_catalog, pg_temp | no | trigger on gateway events | B1.4 coverage (gateway events); not re-probed in B1.6 |
 | `aegis_authority.gateway_cancel_guard()` | aegis_authority_owner | pg_catalog, pg_temp | no | trigger | B1.4 coverage; not re-probed in B1.6 |
 | `aegis_authority.gateway_execution_created()` | aegis_authority_owner | pg_catalog, pg_temp | no | trigger | B1.4 coverage; not re-probed in B1.6 |
-| `aegis_migrations.applied_versions()` | (migration owner) | pg_catalog, aegis_migrations | no (not in the executable list) | readiness.ts | migration-status read; not an authority path |
+| `aegis_migrations.applied_versions()` | (migration owner) | pg_catalog, aegis_migrations | **yes** (granted by migration 014; the readiness read of migration names only) | readiness.ts | covered by the executable-list probe (eleven entries) |
 
 Summary of the walk:
-- Runtime-executable by `aegis_app`: exactly the ten functions in the `aegis_authority` rows marked **yes** above. The catalogue probe asserts this exact set, and that no `aegis` definer and no `embeddable_chunk`, `approval_lease_live` or gateway trigger is executable by the runtime login.
+- Runtime-executable by `aegis_app`: exactly eleven functions, the ten in `aegis_authority` marked **yes** above plus `aegis_migrations.applied_versions()`. The catalogue probe asserts this exact set (ordered name list), and that no `aegis` definer and no `embeddable_chunk`, `approval_lease_live` or gateway trigger is executable by the runtime login.
 - Triggers and internal helpers are reached only through the definers above or through table writes. Table writes by `aegis_app` are constrained by column grants and by the guards (next section).
 - Owner: every `aegis_authority` definer is owned by `aegis_authority_owner`. The `aegis` definers are owned by the migration role used in CI (`aegis_ci_admin`). Whether that role has `BYPASSRLS` in a deployed environment has not been verified in this record. This is OPEN, and it bears on F4.
 - Indirect reads and writes through definers: the approval, lease, checkpoint and attempt paths are probed at runtime through the production store and through raw statements. `bound_grant` and `verify_assertion` have no direct-call probe (OPEN). `record_case_change`, the gateway triggers and the rate-limit and embedding definers rely on earlier-phase coverage and are not re-probed in B1.6 (OPEN for an exhaustive B1.6 walk).
@@ -96,7 +99,18 @@ Summary of the walk:
 
 Migration 033 re-grants `UPDATE` on `aegis.workflow_executions` to `aegis_app` for `state`, `attempts`, `next_attempt_at`, `lease_owner`, `lease_expires_at`, `version`, `last_error_class`, `updated_at`, `approval_id`, `cancel_requested` and `approval_granted`. Migration 034 does not revoke them. So for these columns the **guard**, not the privilege, is the control. The runtime probes confirm this: a direct transition to `running` with a forged lease is refused by the lease check (`workflow attempt requires a valid lease`), and a direct attempt-count change is refused by the attempt guard (`attempt count changes only when an attempt starts`). Both are asserted with their exact SQLSTATE and message at `049569d`.
 
-Whether every one of those columns is refused by a guard in every direct case is OPEN for the record: the guard covers transitions, attempts, the lease and the approval fields in the transition and approval guards, and the independent review will check the remaining columns (`next_attempt_at`, `last_error_class`, `cancel_requested`).
+The guard in migration 036 (`aegis.workflow_execution_guard`, lines 36 to 206) was read in full for this record. Findings:
+
+- **Ownership gate (all direct updates, not only some).** For every non-requeue update the guard takes the `workflow_drive` grant whose principal is the execution's starter (036:75-76). A tenant member who is not the starter cannot change any of these columns, including `cancel_requested`. Cancellation of one's own execution is the documented starter action (B1.5 purpose matrix).
+- `attempts`: changes only with a pending or retry_wait to running step, by exactly one, and that step needs a valid lease (036:97-101, 205).
+- `version`: changes only with a state change, by exactly one (036:91-93).
+- `state`: only the listed legal transitions; the running, succeeded, failed and retry_wait steps need a valid lease (036:90, 200-205).
+- `cancel_requested`: false to true once (036:145-146); the requester is derived from the starter grant (036:157-166).
+- `approval_granted`: refused without a state change (036:115); with one it needs an approved approval of this execution (036:127-133).
+- `next_attempt_at` and `last_error_class`: refused without a state change (036:107-112).
+- `lease_owner` and `lease_expires_at`: a new claim needs the capability issued in the same transaction (036:174-183); a held lease changes only for its holder with the current token (036:185-198). **Residual, no authority gain:** clearing `lease_owner` or changing `lease_expires_at` while the holder has expired falls through all three branches, so the starter can do it without the capability. It gives no authority: `approval_lease_live` requires a live lease and a matching token, and a new claim needs a capability issued in that transaction. It is recorded as a pre-existing nit (migrations 033 and 036), not as a B1.6 defect. A runtime probe for it is OPEN.
+
+The guard refuses every direct case of these columns except the lease-clearing residual above.
 
 ## Sequence privileges (migrations 016, 017, 018, 037)
 
@@ -140,9 +154,23 @@ Each of the six exceptions is a `SECURITY DEFINER` function that keeps the pin i
 1. **Indirect access through every reachable definer**: the walk above covers the 25 definers and the ten runtime-executable functions, and probes the approval, lease, checkpoint, attempt and recovery paths at runtime. Not yet probed: direct calls to `bound_grant` and `verify_assertion` by `aegis_app` with no or a forged assertion; the rate-limit, embedding and gateway definers are covered only by earlier phases; `record_case_change` is not re-probed; the owner's `BYPASSRLS` status in deployment is not verified.
 2. **Loose probes not yet tightened**: the credential-matrix tests (assertion attacks, lines that accept `zero_rows`, `denied_permission` or `refused_guard` together) still accept three classes. Each needs its own exact SQLSTATE and message, which requires one CI run per attack. Those probes stay open until replaced. The invariant and cross-tenant probes have been tightened.
 3. **Column guards**: for the workflow columns `aegis_app` can update directly (see the column section), the record names the guard for each state, attempt and lease change. Not every column has a runtime probe: `next_attempt_at`, `last_error_class` and `cancel_requested` have no direct-write probe with an exact message.
-4. **Review**: a read-only review of the full B1.6 diff at `049569d` was started. Its scope, outcome and findings are recorded below when it returns. A review that has not returned is not a completed review.
+4. **Review**: completed for the diff `cadec797..049569d` (see the review section). Its findings are addressed or recorded there. Not yet re-reviewed: the test-only changes at `36db4f4` and `f80c917`. A re-review of `f80c917` is OPEN.
 5. **Documents**: `docs/F3-AUTHORITY-INVENTORY.md`, `docs/F3-B1-5-ENFORCEMENT.md`, `docs/ENGINEERING-CONTINUATION.md` and the PR #84 description cite the head verified above.
 6. **Gates**: the CI job at `049569d` passed lint, typecheck, unit, web, PostgreSQL, build, whitespace, Terraform and coverage. Coverage percentages are in the raw log, not restated here.
+
+## Final review of `cadec797..049569d` (read-only, `aegis-security-reviewer`)
+
+- Scope read: the whole B1.6 diff (migration 037, the adversarial test file, `transaction.ts`, the test-count updates and the docs), with the migrations named in each claim (014, 016, 017, 018, 032, 033, 034, 035, 036). The reviewer had no git access and worked from the diff file. The execution guard was read in full by the reviewer for lines 82 to 206 and by the record author for lines 1 to 260. This is a read-only review, not a pass.
+- Findings and their disposition:
+  1. **Column guards (reported as important, partly incorrect).** The report said a tenant member could cancel a pending execution or drop an expired lease without the capability. The guard's starter gate (036:75-76) limits every direct update to the starter, so a non-starter member cannot. The remaining case, a starter clearing an expired lease, gives no authority (see the column section). Disposition: recorded as a residual nit; a probe is OPEN.
+  2. **Migration 037 claim (confirmed).** 037 revokes SELECT and INSERT on the three tables (restating 018) and USAGE on the three sequences (the effective change). No migration 001 to 036 is in the diff.
+  3. **Definer list (confirmed, with one gap).** The ten authority definers match the grants. The probe omitted `aegis_migrations.applied_versions`, which the runtime login can execute (migration 014). Disposition: fixed in `f80c917`; the list has eleven entries.
+  4. **Sequences (confirmed).** 016 and 017 granted USAGE only; 037 revokes it; no SELECT or UPDATE grant was found. The identity default needs the inserter's INSERT privilege, which `aegis_app` never had.
+  5. **Loose attribution (important, OPEN).** The credential-matrix tests (lines 180 to 322) accept `zero_rows`, `denied_permission` or `refused_guard` together. A genuine-read control is a separate session, so it does not show which rule refused the attack. Disposition: OPEN; each attack needs its own exact SQLSTATE and message, verified by CI.
+  6. **Requeue against a cancelled row (nit).** The assertion accepted either a zero-row result or a message match. Disposition: fixed in `36db4f4` and `f80c917`. The statement returns zero rows without an error because the requeue purpose's row policy does not expose the row for update; the terminal guard is not reached by this statement. The probe asserts exactly that, and checks that the row exists and stays cancelled.
+  7. **Shadow probe (nit).** It passes if the runtime login cannot create a temporary function, so it does not prove the pin. The comment says so. Disposition: kept as observation only.
+  8. **Secret printing (nit, no leak found).** Capability values are compared as booleans; the lock diagnostic truncates messages to 60 characters and does not include parameters.
+  9. **Not checked by the reviewer:** the RLS policy text, `authority-session.ts`, `authority-test-provisioning.ts`, and the test-run output. Those are not covered by this review.
 
 ## Residual scope owned by later phases (not part of B1.6 acceptance)
 
