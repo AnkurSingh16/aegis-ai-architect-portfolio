@@ -1352,13 +1352,13 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
   it('forged lease capability cannot advance an execution; state is unchanged', async () => {
     const before = await admin.query<{ state: string; attempts: number; version: number }>(
       'SELECT state, attempts, version FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
-    const outcome = await rawTxn(app, async (client) => {
-      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
-      await client.query("SELECT set_config('aegis.lease_token', $1, true)", [randomBytes(32).toString('base64')]);
-      return observe(client, `UPDATE aegis.workflow_executions SET state = 'succeeded', version = version + 1
-        WHERE execution_id = $1 AND tenant_id = $2`, [executionId, north.tenantId]);
-    });
-    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/);
+    // The runtime login holds no UPDATE on state, so the forged write is refused by privilege before the lease is examined.
+    // The exact privilege message is asserted, so a missing row or a different refusal cannot satisfy this probe.
+    const outcome = await rawAttempt(operator, 'workflow_drive', randomBytes(32).toString('base64'),
+      `UPDATE aegis.workflow_executions SET state = 'succeeded', version = version + 1 WHERE execution_id = $1 AND tenant_id = $2`,
+      [executionId, north.tenantId]);
+    expect(outcome.code).toBe('42501');
+    expect(outcome.message).toMatch(/permission denied for table workflow_executions/);
     const after = await admin.query<{ state: string; attempts: number; version: number }>(
       'SELECT state, attempts, version FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
     expect(after.rows[0]).toEqual(before.rows[0]);
@@ -1366,11 +1366,10 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
 
   it('direct attempt-counter increment without a legitimate transition is refused', async () => {
     const before = await admin.query<{ attempts: number }>('SELECT attempts FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
-    const outcome = await rawTxn(app, async (client) => {
-      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
-      return observe(client, 'UPDATE aegis.workflow_executions SET attempts = attempts + 1 WHERE execution_id = $1', [executionId]);
-    });
-    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/);
+    const outcome = await rawAttempt(operator, 'workflow_drive', null,
+      'UPDATE aegis.workflow_executions SET attempts = attempts + 1 WHERE execution_id = $1', [executionId]);
+    expect(outcome.code).toBe('42501');
+    expect(outcome.message).toMatch(/permission denied for table workflow_executions/);
     const after = await admin.query<{ attempts: number }>('SELECT attempts FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
     expect(after.rows[0]).toEqual(before.rows[0]);
   });
@@ -1391,15 +1390,12 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
         VALUES ($1, 'forged', repeat('a', 64), 'approved', 'forged-requester', 'forged-approver', now() + interval '1 minute')`, [north.tenantId]);
     });
     expect(insert.outcome).toBe('denied_permission');
-    // NOT YET A QUALIFIED PROBE for an existing pending approval: the administrator cannot seed one (the database trigger correctly refuses an
-    // insert without a bound workflow_drive grant), and a genuine row needs the production approval path. This only shows that an update
-    // naming a non-existent approval does not succeed. It is listed as open in docs/F3-B1-6-QUALIFICATION.md.
-    const update = await rawTxn(app, async (client) => {
-      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
-      return observe(client, "UPDATE aegis.tool_approvals SET status = 'approved', approved_by = 'forged-approver' WHERE approval_id = $1",
-        [randomUUID()]);
-    });
-    expect(update.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/);
+    // The update names a random identifier on purpose: the privilege check runs before any row lookup, so this refusal does not depend
+    // on whether a row exists. The genuine-row case is the same-row control in the write-probe block above.
+    const update = await rawAttempt(operator, 'approval_decide', null,
+      "UPDATE aegis.tool_approvals SET status = 'approved', approved_by = 'forged-approver' WHERE approval_id = $1", [randomUUID()]);
+    expect(update.code).toBe('42501');
+    expect(update.message).toMatch(/permission denied for table tool_approvals/);
   });
 
   it('a cross-tenant operator cannot advance a north execution (state unchanged)', async () => {
@@ -1410,7 +1406,9 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
       return observe(client, `UPDATE aegis.workflow_executions SET state = 'cancelled', version = version + 1
         WHERE execution_id = $1`, [executionId]);
     });
-    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/);
+    // The outsider's statement is refused by privilege (no UPDATE on state). The tenant is not the cause here, so this probe does not
+    // isolate the tenant predicate; the tenant-isolation controls are the read and approval probes elsewhere in this file.
+    expect(outcome.outcome).toBe('denied_permission');
     const after = await admin.query<{ state: string; version: number }>(
       'SELECT state, version FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
     expect(after.rows[0]).toEqual(before.rows[0]);
@@ -1492,4 +1490,39 @@ describe('B1.6 write-probe positive controls (same statement or row, legitimate 
               has_column_privilege('aegis_app', 'aegis.workflow_checkpoints', 'seq', 'INSERT') AS app_seq_insert`);
     expect(grants.rows[0]).toEqual({ owner_update: true, app_update: false, app_seq_insert: false });
   }, 30_000);
+});
+
+describe('B1.6 definer reachability and agent-event sequences (catalogue, explicit roles)', () => {
+  it('the runtime login can execute exactly the ten reviewed authority definers, and no definer of the application schema', async () => {
+    // Head catalogue: 25 SECURITY DEFINER functions exist in aegis and aegis_authority. This set is the subset the runtime login may call.
+    // Any new grant, PUBLIC grant or new definer that the runtime login can call fails this exact comparison.
+    const executable = (await admin.query<{ fn: string }>(
+      `SELECT n.nspname || '.' || p.proname AS fn FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname IN ('aegis', 'aegis_authority') AND p.prosecdef AND has_function_privilege('aegis_app', p.oid, 'EXECUTE')
+       ORDER BY 1`)).rows.map((row) => row.fn);
+    expect(executable).toEqual([
+      'aegis_authority.approval_consume', 'aegis_authority.approval_decide', 'aegis_authority.approval_request',
+      'aegis_authority.bound_grant', 'aegis_authority.store_chunk_embedding', 'aegis_authority.take_rate_token',
+      'aegis_authority.verify_assertion', 'aegis_authority.workflow_claim', 'aegis_authority.workflow_create_execution',
+      'aegis_authority.workflow_recoverable',
+    ]);
+    // The internal liveness helper and the trigger functions are not runtime-executable.
+    const internal = await admin.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'aegis_authority' AND p.proname IN ('approval_lease_live', 'embeddable_chunk', 'gateway_cancel_event')
+         AND has_function_privilege('aegis_app', p.oid, 'EXECUTE')`);
+    expect(internal.rows[0]!.n).toBe(0);
+  });
+
+  it('the runtime login holds no USAGE, SELECT or UPDATE on the three agent event sequences; the orchestrator login keeps USAGE (positive control)', async () => {
+    const seqs = ['aegis.agent_execution_events_event_id_seq', 'aegis.agent_message_events_event_id_seq', 'aegis.agent_outbox_actions_action_id_seq'];
+    const rows = (await admin.query<{ seq: string; app_usage: boolean; app_select: boolean; app_update: boolean; orch_usage: boolean }>(
+      `SELECT s AS seq, has_sequence_privilege('aegis_app', s, 'USAGE') AS app_usage,
+              has_sequence_privilege('aegis_app', s, 'SELECT') AS app_select,
+              has_sequence_privilege('aegis_app', s, 'UPDATE') AS app_update,
+              has_sequence_privilege('aegis_orchestrator', s, 'USAGE') AS orch_usage
+       FROM unnest($1::text[]) AS s ORDER BY 1`, [seqs])).rows;
+    expect(rows).toHaveLength(3);
+    for (const row of rows) expect(row).toMatchObject({ app_usage: false, app_select: false, app_update: false, orch_usage: true });
+  });
 });
