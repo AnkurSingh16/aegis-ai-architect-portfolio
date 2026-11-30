@@ -6,6 +6,7 @@ import { createDatabasePool } from '../storage/database.js';
 import { roleUrl } from '../orchestration/messaging/testing/support.js';
 import { applicationSigner, authorisedRunner, withBoundTransaction, type AuthorityPurpose, type VerifiedIdentity } from './authority-session.js';
 import { withAuthenticatedTransaction } from './transaction.js';
+import { createPostgresApprovalStore } from '../security/tool-approval-store.js';
 import { assertionForTest, APP_KEY_ID, TEST_AUDIENCE } from './authority-test-provisioning.js';
 import { createDurableStore } from '../workflow/durable-store.js';
 import { provisionWorkflowMember, revokeWorkflowMember } from '../workflow/workflow-test-authority.js';
@@ -272,6 +273,93 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
       return observe(client, readProbe, [north.tenantId]);
     });
     expect(outcome.outcome).not.toBe('allowed');
+  });
+});
+
+/** Stored state of one approval, read through the administrator connection. Never returns the capability. */
+async function approvalState(approvalId: string) {
+  return (await admin.query<{ status: string; requested_by: string; approved_by: string | null; consumed: boolean }>(
+    `SELECT status, requested_by, approved_by, consumed_at IS NOT NULL AS consumed FROM aegis.tool_approvals WHERE approval_id = $1`,
+    [approvalId])).rows[0]!;
+}
+
+/** A refusal is acceptable only as a boolean false or a database refusal (42501 or P0001). Anything else fails the probe. */
+async function refusedOrFalse(run: () => Promise<boolean>): Promise<'false' | 'refused'> {
+  try {
+    const value = await run();
+    if (value === false) return 'false';
+    throw new Error('expected the database to refuse, but it reported success');
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code === '42501' || code === 'P0001') return 'refused';
+    throw error;
+  }
+}
+
+describe('B1.6 approval path through production workflow code (runtime identities, independent stored state)', () => {
+  it('a genuine pending approval is refused for self-approval, forged or foreign consumption, and cross-execution capability; the valid path consumes exactly once', async () => {
+    const approver = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-approver');
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const approvals = createPostgresApprovalStore(app);
+    const now = new Date();
+    const leaseExpiresAt = new Date(now.getTime() + 5 * 60 * 1000);
+
+    // Positive control 1: the production store creates an execution and claims an attempt.
+    const { executionId } = await store.createExecution(north.tenantId, `b16-approval-${randomUUID()}`, 3, 'b16-approval');
+    const owner = `b16-owner-${randomUUID()}`;
+    const claimed = await store.claim(executionId, north.tenantId, owner, now, leaseExpiresAt);
+    expect(claimed).not.toBeNull();
+    const token = store.leaseCapability(executionId, owner);
+    expect(typeof token).toBe('string');
+
+    // Positive control 2: a second execution, claimed, so that its capability can be presented against the first execution.
+    const other = await store.createExecution(north.tenantId, `b16-other-${randomUUID()}`, 3, 'b16-approval');
+    const otherOwner = `b16-other-owner-${randomUUID()}`;
+    expect(await store.claim(other.executionId, north.tenantId, otherOwner, now, leaseExpiresAt)).not.toBeNull();
+    const otherToken = store.leaseCapability(other.executionId, otherOwner);
+    expect(typeof otherToken).toBe('string');
+
+    // Positive control 3: the production path creates a real pending approval for the live attempt.
+    const approvalId = await approvals.create({ tenantId: north.tenantId, executionId, toolName: 'b16-tool', actionDigest: 'c'.repeat(64),
+      identity: operator, expiresAt: new Date(now.getTime() + 10 * 60 * 1000), leaseToken: token! });
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', requested_by: operator.subject, consumed: false });
+
+    const consume = (identity: VerifiedIdentity, leaseToken: string) => approvals.consume({ approvalId, tenantId: north.tenantId,
+      executionId, toolName: 'b16-tool', actionDigest: 'c'.repeat(64), identity, leaseToken });
+
+    // Requester cannot approve its own request.
+    expect(await approvals.approve(approvalId, north.tenantId, operator)).toBe(false);
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
+
+    // Consumption before any decision is refused, with the valid capability.
+    expect(await refusedOrFalse(() => consume(operator, token!))).toBeDefined();
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
+
+    // A forged capability is refused.
+    expect(await refusedOrFalse(() => consume(operator, randomBytes(32).toString('base64')))).toBeDefined();
+
+    // A genuine capability of another execution is refused for this approval.
+    expect(await refusedOrFalse(() => consume(operator, otherToken!))).toBeDefined();
+
+    // A genuine decision by a second operator.
+    expect(await approvals.approve(approvalId, north.tenantId, approver)).toBe(true);
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', approved_by: approver.subject, consumed: false });
+
+    // After approval, the forged and cross-execution attempts still fail and leave the stored state unchanged.
+    expect(await refusedOrFalse(() => consume(operator, randomBytes(32).toString('base64')))).toBeDefined();
+    expect(await refusedOrFalse(() => consume(operator, otherToken!))).toBeDefined();
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', consumed: false });
+
+    // A different tenant's principal cannot consume a north approval.
+    expect(await refusedOrFalse(() => approvals.consume({ approvalId, tenantId: north.tenantId, executionId, toolName: 'b16-tool',
+      actionDigest: 'c'.repeat(64), identity: outsider, leaseToken: token! }))).toBeDefined();
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', consumed: false });
+
+    // The valid path consumes exactly once.
+    expect(await consume(operator, token!)).toBe(true);
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'consumed', consumed: true });
+    expect(await consume(operator, token!)).toBe(false);
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'consumed', consumed: true });
   });
 });
 
