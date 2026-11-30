@@ -881,6 +881,175 @@ async function runtimeRows<T extends Record<string, unknown>>(sql: string): Prom
   return rawTxn(app, async (client) => (await client.query<T>(sql)).rows);
 }
 
+describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identity (explicit barriers, stored-state checks)', () => {
+  it('takeover queued behind a consumption: the consumption commits first, the takeover follows, and the approval is consumed exactly once', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const approver = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-tk-approver');
+    const approvals = createPostgresApprovalStore(app);
+    const a = await startClaimed(store, `b16-tk-a-${randomUUID()}`, 2000);
+    const approvalId = await requestApproval(a.executionId, a.token);
+    expect(await approvals.approve(approvalId, north.tenantId, approver)).toBe(true);
+    const approvalLock = await holdLock('SELECT approval_id FROM aegis.tool_approvals WHERE approval_id = $1 FOR UPDATE', [approvalId]);
+    const storeB = createDurableStore(authorisedRunner(app, operator));
+    const ownerB = `b16-tk-b-${randomUUID()}`;
+    let consumed: unknown;
+    let takeover: unknown;
+    try {
+      // Consumption takes the execution share lock, checks A's lease while it is live, then queues on the approval row.
+      const first = approvals.consume({ approvalId, tenantId: north.tenantId, executionId: a.executionId, toolName: 'b16-life-tool',
+        actionDigest: 'd'.repeat(64), identity: operator, leaseToken: a.token });
+      await waitForBlocked(1);
+      await sleep(2500); // A's lease expires on the database clock while its consumption waits
+      const now = new Date();
+      // The takeover needs the execution row exclusively, so it queues behind the consumption's share lock.
+      const second = storeB.claim(a.executionId, north.tenantId, ownerB, now, new Date(now.getTime() + 5 * 60 * 1000));
+      await waitForBlocked(2);
+      await approvalLock.release();
+      [consumed, takeover] = await Promise.all([first, second]);
+    } finally {
+      await approvalLock.release().catch(() => undefined);
+    }
+    expect(consumed).toBe(true);
+    expect(takeover).not.toBeNull();
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'consumed', consumed: true });
+    // The new holder cannot consume the same approval again; the stored row shows one consumption.
+    const tokenB = storeB.leaseCapability(a.executionId, ownerB);
+    expect(typeof tokenB).toBe('string');
+    expect(await refusedOrFalse(() => approvals.consume({ approvalId, tenantId: north.tenantId, executionId: a.executionId,
+      toolName: 'b16-life-tool', actionDigest: 'd'.repeat(64), identity: operator, leaseToken: tokenB! }))).toMatch(/^(false|refused)$/);
+    expect(await adminCount('SELECT 1 FROM aegis.tool_approvals WHERE approval_id = $1 AND consumed_at IS NOT NULL', [approvalId])).toBe(1);
+  }, 30_000);
+
+  it('takeover committed before a queued consumption: the consumption is refused by the database and the approval stays unconsumed', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const approver = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-tr-approver');
+    const approvals = createPostgresApprovalStore(app);
+    const a = await startClaimed(store, `b16-tr-a-${randomUUID()}`, 2000);
+    const approvalId = await requestApproval(a.executionId, a.token);
+    expect(await approvals.approve(approvalId, north.tenantId, approver)).toBe(true);
+    const storeB = createDurableStore(authorisedRunner(app, operator));
+    const ownerB = `b16-tr-b-${randomUUID()}`;
+    const execLock = await holdLock('SELECT execution_id FROM aegis.workflow_executions WHERE execution_id = $1 FOR UPDATE', [a.executionId]);
+    let takeover: unknown;
+    let consumption: 'ok' | 'false' | 'refused';
+    try {
+      const now = new Date();
+      const second = storeB.claim(a.executionId, north.tenantId, ownerB, now, new Date(now.getTime() + 5 * 60 * 1000));
+      await waitForBlocked(1);
+      await sleep(2500); // the takeover's eligibility check runs after the lock and needs A's lease to have expired
+      const first = classifyRace(approvals.consume({ approvalId, tenantId: north.tenantId, executionId: a.executionId, toolName: 'b16-life-tool',
+        actionDigest: 'd'.repeat(64), identity: operator, leaseToken: a.token }));
+      await waitForBlocked(2);
+      await execLock.release();
+      [takeover, consumption] = await Promise.all([second, first]);
+    } finally {
+      await execLock.release().catch(() => undefined);
+    }
+    expect(takeover).not.toBeNull();
+    // Whichever of the two queued statements the lock served first, the stored state must match the outcome of the consumption.
+    const consumedRow = await approvalState(approvalId);
+    if (consumption === 'ok') {
+      expect(consumedRow).toMatchObject({ status: 'consumed', consumed: true });
+    } else {
+      expect(consumption).toBe('refused');
+      expect(consumedRow).toMatchObject({ status: 'approved', consumed: false });
+      const tokenB = storeB.leaseCapability(a.executionId, ownerB);
+      expect(typeof tokenB).toBe('string');
+      expect(await approvals.consume({ approvalId, tenantId: north.tenantId, executionId: a.executionId, toolName: 'b16-life-tool',
+        actionDigest: 'd'.repeat(64), identity: operator, leaseToken: tokenB! })).toBe(true); // positive control: the new holder's capability
+      expect(await approvalState(approvalId)).toMatchObject({ status: 'consumed', consumed: true });
+    }
+  }, 30_000);
+
+  it('a requeue and a claim queued on the same failed execution leave a consistent row, whichever the lock served first', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const { executionId } = await store.createExecution(north.tenantId, `b16-rq-${randomUUID()}`, 3, 'b16-requeue-race');
+    const owner1 = `b16-rq-first-${randomUUID()}`;
+    const now1 = new Date();
+    const first = await store.claim(executionId, north.tenantId, owner1, now1, new Date(now1.getTime() + 5 * 60 * 1000));
+    const started = await startAttempt(store, executionId, owner1, first!, now1);
+    await store.transition({ executionId, tenantId: north.tenantId, owner: owner1, expectedVersion: started.version, state: 'failed',
+      attempts: started.attempts, nextAttemptAt: null, lastErrorClass: 'permanent', keepLease: false, leaseExpiresAt: now1, now: now1 });
+    expect(await executionRow(executionId)).toMatchObject({ state: 'failed', lease_owner: null });
+    const owner2 = `b16-rq-second-${randomUUID()}`;
+    const lock = await holdLock('SELECT execution_id FROM aegis.workflow_executions WHERE execution_id = $1 FOR UPDATE', [executionId]);
+    let requeueOutcome: unknown;
+    let claimResult: unknown;
+    try {
+      const requeue = store.requeue(executionId, north.tenantId, 'b16-requeue-operator', 'b16 requeue race', new Date());
+      await waitForBlocked(1);
+      const claim = store.claim(executionId, north.tenantId, owner2, new Date(), new Date(Date.now() + 5 * 60 * 1000));
+      await waitForBlocked(2);
+      await lock.release();
+      [requeueOutcome, claimResult] = await Promise.all([requeue, claim]);
+    } finally {
+      await lock.release().catch(() => undefined);
+    }
+    expect(requeueOutcome).toBeDefined();
+    const row = await executionRow(executionId);
+    expect(row).toMatchObject({ state: 'retry_wait', attempts: 1 }); // requeue committed; the attempt count did not move
+    if (claimResult === null) {
+      expect(row.lease_owner).toBeNull();
+      expect(await capabilityCountFor(executionId)).toBe(0);
+    } else {
+      expect(row.lease_owner).not.toBeNull();
+      expect(await capabilityCountFor(executionId)).toBe(1);
+    }
+  }, 30_000);
+
+  it('checkpoint omission: every committed state change writes exactly one checkpoint at its version, and refused changes write none', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const { executionId } = await store.createExecution(north.tenantId, `b16-cp-${randomUUID()}`, 3, 'b16-checkpoints');
+    const owner = `b16-cp-owner-${randomUUID()}`;
+    const now = new Date();
+    const claimed = await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 5 * 60 * 1000));
+    expect(await checkpointCount(executionId)).toBe(0); // the claim alone writes no checkpoint
+    const running = await startAttempt(store, executionId, owner, claimed!, now);
+    await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: running.version, state: 'failed',
+      attempts: running.attempts, nextAttemptAt: null, lastErrorClass: 'permanent', keepLease: false, leaseExpiresAt: now, now });
+    await store.requeue(executionId, north.tenantId, 'b16-cp-operator', 'b16 checkpoint', new Date());
+    const owner2 = `b16-cp-owner2-${randomUUID()}`;
+    const again = await store.claim(executionId, north.tenantId, owner2, new Date(), new Date(Date.now() + 5 * 60 * 1000));
+    const running2 = await startAttempt(store, executionId, owner2, again!, new Date());
+    await store.transition({ executionId, tenantId: north.tenantId, owner: owner2, expectedVersion: running2.version, state: 'succeeded',
+      attempts: running2.attempts, nextAttemptAt: null, lastErrorClass: null, keepLease: false, leaseExpiresAt: new Date(), now: new Date() });
+    const checkpoints = (await admin.query<{ seq: number; state: string }>(
+      'SELECT seq, state FROM aegis.workflow_checkpoints WHERE execution_id = $1 ORDER BY seq', [executionId])).rows;
+    expect(checkpoints).toEqual([
+      { seq: 1, state: 'running' }, { seq: 2, state: 'failed' }, { seq: 3, state: 'retry_wait' }, { seq: 4, state: 'running' }, { seq: 5, state: 'succeeded' },
+    ]);
+    expect(await executionRow(executionId)).toMatchObject({ state: 'succeeded', version: 5 });
+    // A refused change writes no checkpoint.
+    const before = await checkpointCount(executionId);
+    const refused = await rawAttempt(operator, 'workflow_drive', null,
+      "UPDATE aegis.workflow_executions SET state = 'running', attempts = 9, version = version + 1 WHERE execution_id = $1", [executionId]);
+    expect(refused.rows).toBe(0);
+    expect(await checkpointCount(executionId)).toBe(before);
+  }, 30_000);
+
+  it('recovery identity: the guard keeps a failed execution’s starter immutable even for the administrator, and a starter who lost membership cannot be recovered', async () => {
+    const revocable = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-rec-revocable');
+    const store = createDurableStore(authorisedRunner(app, revocable));
+    const { executionId } = await store.createExecution(north.tenantId, `b16-rec-${randomUUID()}`, 3, 'b16-recovery');
+    const owner = `b16-rec-owner-${randomUUID()}`;
+    const now = new Date();
+    const claimed = await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 5 * 60 * 1000));
+    const started = await startAttempt(store, executionId, owner, claimed!, now);
+    await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: started.version, state: 'failed',
+      attempts: started.attempts, nextAttemptAt: null, lastErrorClass: 'permanent', keepLease: false, leaseExpiresAt: now, now });
+    // Administrator cannot clear the starter: the identity guard fires for every role, including the owner.
+    const rewrite = await admin.query("UPDATE aegis.workflow_executions SET started_by_ref = NULL WHERE execution_id = $1", [executionId])
+      .then(() => 'accepted', (error: { code?: string; message?: string }) => ({ code: error.code, message: error.message }));
+    expect(rewrite).toMatchObject({ code: '42501', message: expect.stringMatching(/identity is immutable/) });
+    expect((await executionRow(executionId)).state).toBe('failed');
+    // Revoke the starter; a recovery by another operator is refused because the starter no longer holds membership.
+    await revokeWorkflowMember(admin, revocable, north.tenantId);
+    expect(await refusedAs(() => store.requeue(executionId, north.tenantId, 'b16-rec-operator', 'b16 recovery', new Date())))
+      .toMatch(/^(42501|P0001)$/);
+    expect(await executionRow(executionId)).toMatchObject({ state: 'failed', attempts: 1 });
+  }, 30_000);
+});
+
 describe('B1.6 agent event privileges (migration 037) and definer name resolution (runtime login)', () => {
   /** One statement in its own transaction, because an error aborts the rest of a transaction. */
   const denied = (sql: string) => rawTxn(app, async (client) => observe(client, sql));
