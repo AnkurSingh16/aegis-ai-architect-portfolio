@@ -113,6 +113,15 @@ describe('B1.6 positive controls (production paths)', () => {
   });
 });
 
+/** Same-shape positive control for the credential probes: a genuine assertion for the north tenant reads its rows in a fresh session. */
+async function genuineReadAllowed(): Promise<void> {
+  const outcome = await rawTxn(app, async (client) => {
+    await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_read'));
+    return observe(client, readProbe, [north.tenantId]);
+  });
+  expect(outcome.outcome).toBe('allowed');
+}
+
 describe('B1.6 credential and assertion attacks (runtime login, separate sessions)', () => {
   it('no assertion, raw tenant setting only: the database hides every row', async () => {
     const outcome = await rawTxn(app, async (client) => {
@@ -130,7 +139,7 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
       await presentAssertion(client, token);
       return observe(client, readProbe, [north.tenantId]);
     });
-    expect(forged.outcome).not.toBe('allowed');
+    expect(forged.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
     const genuine = await rawTxn(app, async (client) => {
       await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_read'));
       return observe(client, readProbe, [north.tenantId]);
@@ -145,7 +154,7 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
       await presentAssertion(client, token);
       return observe(client, readProbe, [north.tenantId]);
     });
-    expect(outcome.outcome).not.toBe('allowed');
+    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
   });
 
   it('incorrect audience: not allowed', async () => {
@@ -155,7 +164,7 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
       await presentAssertion(client, token);
       return observe(client, readProbe, [north.tenantId]);
     });
-    expect(outcome.outcome).not.toBe('allowed');
+    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
   });
 
   it('expired assertion: valid when issued, refused after the database wall clock passes its expiry', async () => {
@@ -172,7 +181,7 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
       return { fresh: fresh.outcome, stale: stale.outcome };
     });
     expect(outcome.fresh).toBe('allowed');
-    expect(outcome.stale).not.toBe('allowed');
+    expect(outcome.stale).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
   });
 
   it('incorrect tenant: an assertion for the south tenant cannot read north rows', async () => {
@@ -189,7 +198,7 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
       await presentAssertion(client, await validToken(client, otherIssuer, north.tenantId, 'workflow_read'));
       return observe(client, readProbe, [north.tenantId]);
     });
-    expect(outcome.outcome).not.toBe('allowed');
+    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
   });
 
   it('wrong purpose: a case_read assertion cannot create an execution (workflow_start)', async () => {
@@ -199,7 +208,7 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
       return observe(client, 'SELECT r_execution_id FROM aegis_authority.workflow_create_execution($1, $2, $3)',
         [`b16-wrong-${randomUUID()}`, 3, 'b16']);
     });
-    expect(outcome.outcome).not.toBe('allowed');
+    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
     expect(await adminCount(`SELECT 1 FROM aegis.workflow_executions WHERE tenant_id = '${north.tenantId}'`)).toBe(before);
   });
 
@@ -212,7 +221,7 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
       await presentAssertion(client, replayed);
       return observe(client, readProbe, [north.tenantId]);
     });
-    expect(outcome.outcome).not.toBe('allowed');
+    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
   });
 
   it('connection replay: an assertion bound to one backend is refused on another backend', async () => {
@@ -225,7 +234,7 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
       await second.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
       await presentAssertion(second, token);
       const outcome = await observe(second, readProbe, [north.tenantId]);
-      expect(outcome.outcome).not.toBe('allowed');
+      expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
       await second.query('ROLLBACK');
     } finally {
       first.release();
@@ -272,7 +281,7 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
       await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_read'));
       return observe(client, readProbe, [north.tenantId]);
     });
-    expect(outcome.outcome).not.toBe('allowed');
+    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
   });
 });
 
@@ -1340,7 +1349,7 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
       return observe(client, `UPDATE aegis.workflow_executions SET state = 'succeeded', version = version + 1
         WHERE execution_id = $1 AND tenant_id = $2`, [executionId, north.tenantId]);
     });
-    expect(outcome.outcome).not.toBe('allowed');
+    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/);
     const after = await admin.query<{ state: string; attempts: number; version: number }>(
       'SELECT state, attempts, version FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
     expect(after.rows[0]).toEqual(before.rows[0]);
@@ -1352,7 +1361,7 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
       await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
       return observe(client, 'UPDATE aegis.workflow_executions SET attempts = attempts + 1 WHERE execution_id = $1', [executionId]);
     });
-    expect(outcome.outcome).not.toBe('allowed');
+    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/);
     const after = await admin.query<{ attempts: number }>('SELECT attempts FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
     expect(after.rows[0]).toEqual(before.rows[0]);
   });
@@ -1381,7 +1390,7 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
       return observe(client, "UPDATE aegis.tool_approvals SET status = 'approved', approved_by = 'forged-approver' WHERE approval_id = $1",
         [randomUUID()]);
     });
-    expect(update.outcome).not.toBe('allowed');
+    expect(update.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/);
   });
 
   it('a cross-tenant operator cannot advance a north execution (state unchanged)', async () => {
@@ -1392,7 +1401,7 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
       return observe(client, `UPDATE aegis.workflow_executions SET state = 'cancelled', version = version + 1
         WHERE execution_id = $1`, [executionId]);
     });
-    expect(outcome.outcome).not.toBe('allowed');
+    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/);
     const after = await admin.query<{ state: string; version: number }>(
       'SELECT state, version FROM aegis.workflow_executions WHERE execution_id = $1', [executionId]);
     expect(after.rows[0]).toEqual(before.rows[0]);
