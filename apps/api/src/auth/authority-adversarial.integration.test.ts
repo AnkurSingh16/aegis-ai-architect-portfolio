@@ -451,11 +451,12 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     const store = createDurableStore(authorisedRunner(app, operator));
     const owner = `b16-release-${randomUUID()}`;
     const { executionId, claimed, token } = await startClaimed(store, owner, 5 * 60 * 1000);
-    const approvalId = await requestApproval(executionId, token); // positive control while the attempt holds the lease
+    const approvalId = await requestApproval(executionId, token); // positive control while the claim holds the lease
     expect(await approvalState(approvalId)).toMatchObject({ status: 'pending' });
     const now = new Date();
-    await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: claimed.version, state: 'retry_wait',
-      attempts: claimed.attempts, nextAttemptAt: new Date(now.getTime() + 60_000), lastErrorClass: 'retryable', keepLease: false,
+    const started = await startAttempt(store, executionId, owner, claimed, now);
+    await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: started.version, state: 'retry_wait',
+      attempts: started.attempts, nextAttemptAt: new Date(now.getTime() + 60_000), lastErrorClass: 'retryable', keepLease: false,
       leaseExpiresAt: now, now });
     expect(await adminCount("SELECT 1 FROM aegis.workflow_executions WHERE execution_id = $1 AND state = 'retry_wait' AND lease_owner IS NULL",
       [executionId])).toBe(1);
@@ -570,6 +571,15 @@ async function rawAttempt(identity: VerifiedIdentity, purpose: AuthorityPurpose,
   }
 }
 
+/** Starts the attempt the claim authorised, as the driver does: a transition to running that keeps the lease. */
+async function startAttempt(store: ReturnType<typeof createDurableStore>, executionId: string, owner: string,
+  claimed: { version: number; attempts: number }, now: Date = new Date()): Promise<{ version: number; attempts: number }> {
+  const attempts = claimed.attempts + 1;
+  const version = await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: claimed.version, state: 'running',
+    attempts, nextAttemptAt: null, lastErrorClass: null, keepLease: true, leaseExpiresAt: new Date(now.getTime() + 5 * 60 * 1000), now });
+  return { version, attempts };
+}
+
 /** Stored execution row, read through the administrator connection. Contains no lease or capability value. */
 async function executionRow(executionId: string) {
   return (await admin.query<{ state: string; attempts: number; max_attempts: number; version: number; last_error_class: string | null;
@@ -590,7 +600,10 @@ describe('B1.6 attempt-transition and workflow invariant matrix (migration 036 g
     return { store, executionId };
   }
 
-  /** Claims the execution through the production store and returns the in-memory capability. Never logged. */
+  /**
+   * Claims the execution through the production store, then starts its attempt as the driver does: the claim takes the lease and starts no
+   * attempt; the attempt starts with a transition to running that keeps the lease. Returns the in-memory capability; never logged.
+   */
   async function claimedRunning(store: ReturnType<typeof createDurableStore>, executionId: string) {
     const owner = `b16-matrix-owner-${randomUUID()}`;
     const now = new Date();
@@ -598,10 +611,11 @@ describe('B1.6 attempt-transition and workflow invariant matrix (migration 036 g
     if (claimed === null) throw new Error('claim unexpectedly returned no row');
     const token = store.leaseCapability(executionId, owner);
     if (typeof token !== 'string') throw new Error('claim did not record a capability');
-    return { owner, claimed, token };
+    const started = await startAttempt(store, executionId, owner, claimed, now);
+    return { owner, token, version: started.version, attempts: started.attempts };
   }
 
-  it('a pending execution cannot enter running without a lease; the production claim enters running with exactly one checkpoint', async () => {
+  it('a pending execution cannot enter running without a lease; the claim takes the lease with no checkpoint, and the attempt start writes one', async () => {
     const { store, executionId } = await freshExecution();
     const before = await executionRow(executionId);
     const checkpointsBefore = await checkpointCount(executionId);
@@ -611,7 +625,13 @@ describe('B1.6 attempt-transition and workflow invariant matrix (migration 036 g
     expect(forced.message).toMatch(/requires a valid lease/);
     expect(await executionRow(executionId)).toMatchObject({ state: 'pending', attempts: 0, version: before.version });
     expect(await checkpointCount(executionId)).toBe(checkpointsBefore);
-    await claimedRunning(store, executionId); // positive control
+    const owner = `b16-enter-${randomUUID()}`;
+    const now = new Date();
+    const claimed = await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 5 * 60 * 1000));
+    expect(claimed).not.toBeNull();
+    expect(await executionRow(executionId)).toMatchObject({ state: 'pending', attempts: 0 }); // the claim alone starts no attempt
+    expect(await checkpointCount(executionId)).toBe(checkpointsBefore);
+    await startAttempt(store, executionId, owner, claimed!, now); // positive control: the driver's attempt start
     expect(await executionRow(executionId)).toMatchObject({ state: 'running', attempts: 1 });
     expect(await checkpointCount(executionId)).toBe(checkpointsBefore + 1);
   }, 20_000);
@@ -652,12 +672,12 @@ describe('B1.6 attempt-transition and workflow invariant matrix (migration 036 g
 
   it('an illegal transition is refused, and a terminal execution cannot leave its terminal state', async () => {
     const { store, executionId } = await freshExecution();
-    const { owner, claimed, token } = await claimedRunning(store, executionId);
+    const { owner, attempts, version, token } = await claimedRunning(store, executionId);
     const illegal = await rawAttempt(operator, 'workflow_drive', token, "UPDATE aegis.workflow_executions SET state = 'pending', version = version + 1 WHERE execution_id = $1", [executionId]);
     expect(illegal.message).toMatch(/illegal workflow transition/);
     expect(await executionRow(executionId)).toMatchObject({ state: 'running' });
     const now = new Date();
-    await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: claimed.version, state: 'succeeded', attempts: claimed.attempts,
+    await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: version, state: 'succeeded', attempts,
       nextAttemptAt: null, lastErrorClass: null, keepLease: false, leaseExpiresAt: now, now }); // positive control: legal completion
     expect(await executionRow(executionId)).toMatchObject({ state: 'succeeded' });
     const reopened = await rawAttempt(operator, 'workflow_drive', null,
@@ -685,7 +705,8 @@ describe('B1.6 attempt-transition and workflow invariant matrix (migration 036 g
     const now = new Date();
     expect(await store.requestCancel(executionId, north.tenantId, now, 'b16-first-actor', 'first reason')).toBe('cancel_requested');
     expect(await store.requestCancel(executionId, north.tenantId, now, 'b16-second-actor', 'second reason')).toBe('cancel_requested');
-    expect(await executionRow(executionId)).toMatchObject({ cancel_requested: true, cancel_requested_by: 'b16-first-actor', cancel_reason: 'first reason', state: 'running' });
+    // The requester is the verified identity the database derives from the grant; the supplied actor string is not trusted.
+    expect(await executionRow(executionId)).toMatchObject({ cancel_requested: true, cancel_requested_by: operator.subject, cancel_reason: 'first reason', state: 'running' });
     const rewrite = await rawAttempt(operator, 'workflow_drive', token,
       "UPDATE aegis.workflow_executions SET cancel_reason = 'rewritten' WHERE execution_id = $1", [executionId]);
     expect(rewrite.message).toMatch(/cancellation reason is immutable/);
@@ -705,10 +726,10 @@ describe('B1.6 attempt-transition and workflow invariant matrix (migration 036 g
     const { store, executionId } = await freshExecution(10);
     const actor = 'b16-operator';
     for (let attempt = 1; attempt <= 10; attempt++) {
-      const { owner, claimed } = await claimedRunning(store, executionId);
-      expect(claimed.attempts).toBe(attempt);
+      const { owner, attempts, version } = await claimedRunning(store, executionId);
+      expect(attempts).toBe(attempt);
       const now = new Date();
-      await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: claimed.version, state: 'failed', attempts: attempt,
+      await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: version, state: 'failed', attempts: attempt,
         nextAttemptAt: null, lastErrorClass: 'permanent', keepLease: false, leaseExpiresAt: now, now });
       if (attempt < 10) {
         await store.requeue(executionId, north.tenantId, actor, 'b16 bounded recovery', new Date());
@@ -835,7 +856,8 @@ describe('B1.6 barrier races (administrator row locks fix the order; independent
       await lock.release().catch(() => undefined);
     }
     expect(cancelOutcome).toBe('cancel_requested');
-    expect(await executionRow(executionId)).toMatchObject({ cancel_requested: true, cancel_requested_by: 'b16-race-cancel-actor', state: 'running' });
+    // Requester derived from the verified grant, not from the supplied actor string. The execution was only claimed, so it stays pending.
+    expect(await executionRow(executionId)).toMatchObject({ cancel_requested: true, cancel_requested_by: operator.subject, state: 'pending' });
     // Whichever order the locks served, no approval can be requested after the cancellation is recorded.
     expect(await refusedAs(() => requestApproval(executionId, token))).toMatch(/^(42501|P0001)$/);
     const created = await approvalCountFor(executionId);
@@ -852,6 +874,95 @@ describe('B1.6 barrier races (administrator row locks fix the order; independent
       expect(created).toBe(0);
     }
   }, 30_000);
+});
+
+/** Runs one catalogue query as the runtime login, so that has_*_privilege reports what the runtime can actually do. */
+async function runtimeRows<T extends Record<string, unknown>>(sql: string): Promise<T[]> {
+  return rawTxn(app, async (client) => (await client.query<T>(sql)).rows);
+}
+
+describe('B1.6 effective privilege matrix (runtime login, catalogue and privilege functions)', () => {
+  it('no table in the application or authority schemas grants the runtime login TRUNCATE, REFERENCES or TRIGGER', async () => {
+    const rows = await runtimeRows<{ name: string; priv: string }>(`
+      SELECT c.relname AS name, p.priv FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        CROSS JOIN (VALUES ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) AS p(priv)
+       WHERE n.nspname IN ('aegis', 'aegis_authority') AND c.relkind IN ('r', 'p') AND has_table_privilege(current_user, c.oid, p.priv)`);
+    expect(rows).toEqual([]);
+  });
+
+  it('the runtime login cannot write to any authority-schema table directly (keys, digests, rate-limit policy, grants)', async () => {
+    const rows = await runtimeRows<{ name: string; priv: string }>(`
+      SELECT c.relname AS name, p.priv FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        CROSS JOIN (VALUES ('INSERT'), ('UPDATE'), ('DELETE')) AS p(priv)
+       WHERE n.nspname = 'aegis_authority' AND c.relkind IN ('r', 'p') AND has_table_privilege(current_user, c.oid, p.priv)`);
+    expect(rows).toEqual([]);
+  });
+
+  it('the runtime login has no CREATE on the application, authority or public schemas, and no direct sequence privileges', async () => {
+    const schemas = await runtimeRows<{ schema: string; create: boolean }>(`
+      SELECT s.schema, has_schema_privilege(current_user, s.schema, 'CREATE') AS create
+        FROM (VALUES ('aegis'), ('aegis_authority'), ('public')) AS s(schema)`);
+    expect(schemas.filter((row) => row.create)).toEqual([]);
+    const sequences = await runtimeRows<{ name: string; priv: string }>(`
+      SELECT c.relname AS name, p.priv FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        CROSS JOIN (VALUES ('USAGE'), ('UPDATE')) AS p(priv)
+       WHERE n.nspname IN ('aegis', 'aegis_authority') AND c.relkind = 'S' AND has_sequence_privilege(current_user, c.oid, p.priv)`);
+    expect(sequences).toEqual([]);
+  });
+
+  it('the workflow tables deny the runtime login UPDATE on identity and recovery-provenance columns (column grants, not only the guard)', async () => {
+    const protectedColumns = [
+      ['aegis.workflow_executions', 'tenant_id'], ['aegis.workflow_executions', 'execution_id'],
+      ['aegis.workflow_executions', 'idempotency_key'], ['aegis.workflow_executions', 'started_by_ref'],
+      ['aegis.workflow_executions', 'started_by_subject'], ['aegis.workflow_executions', 'max_attempts'],
+      ['aegis.tool_approvals', 'tenant_id'], ['aegis.tool_approvals', 'requested_by_ref'],
+      ['aegis.tool_approvals', 'action_digest'], ['aegis.tool_approvals', 'expires_at'],
+    ] as const;
+    const granted: string[] = [];
+    for (const [table, column] of protectedColumns) {
+      const [row] = await runtimeRows<{ ok: boolean }>(`SELECT has_column_privilege(current_user, '${table}', '${column}', 'UPDATE') AS ok`);
+      if (row?.ok) granted.push(`${table}.${column}`);
+    }
+    expect(granted).toEqual([]);
+  });
+
+  it('every aegis table that holds tenant data has row-level security enabled and forced', async () => {
+    const rows = await runtimeRows<{ name: string }>(`
+      SELECT DISTINCT c.relname AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'tenant_id' AND NOT a.attisdropped
+       WHERE n.nspname = 'aegis' AND c.relkind = 'r' AND NOT (c.relrowsecurity AND c.relforcerowsecurity)`);
+    expect(rows).toEqual([]);
+  });
+
+  it('no default privilege grants an aegis runtime role on objects created later', async () => {
+    const rows = await runtimeRows<{ owner: string; acl: string }>(`
+      SELECT pg_get_userbyid(defaclrole) AS owner, defaclacl::text AS acl FROM pg_default_acl
+       WHERE defaclacl::text ~ 'aegis_(app|gateway)'`);
+    expect(rows).toEqual([]);
+  });
+
+  it('every SECURITY DEFINER function in the application and authority schemas pins search_path exactly', async () => {
+    const rows = await runtimeRows<{ fn: string; config: string | null }>(`
+      SELECT n.nspname || '.' || p.proname AS fn, array_to_string(p.proconfig, ',') AS config
+        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE p.prosecdef AND n.nspname IN ('aegis', 'aegis_authority')`);
+    expect(rows.filter((row) => row.config !== 'search_path=pg_catalog, pg_temp')).toEqual([]);
+  });
+
+  it('the runtime login cannot execute any SECURITY DEFINER function of the application schema directly', async () => {
+    const rows = await runtimeRows<{ fn: string }>(`
+      SELECT n.nspname || '.' || p.proname AS fn FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE p.prosecdef AND n.nspname = 'aegis' AND has_function_privilege(current_user, p.oid, 'EXECUTE')`);
+    expect(rows).toEqual([]);
+  });
+
+  it('the runtime login cannot disable triggers, which would switch off the transition guards', async () => {
+    const outcome = await rawTxn(app, async (client) => observe(client, 'ALTER TABLE aegis.workflow_executions DISABLE TRIGGER ALL'));
+    expect(outcome.outcome).toBe('denied_permission');
+    const enabled = await adminCount(`SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+      WHERE c.relname = 'workflow_executions' AND NOT t.tgisinternal AND t.tgenabled = 'D'`);
+    expect(enabled).toBe(0);
+  });
 });
 
 describe('B1.6 effective privilege catalogue (runtime role attributes, membership, definers, policies)', () => {

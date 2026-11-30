@@ -7,8 +7,9 @@ import { applicationSigner, bindAuthority, boundRole, type AuthorityPurpose } fr
  * Authorization and case queries share one REPEATABLE READ transaction on one checked-out connection. Authority is established inside that
  * transaction: the application signs an assertion bound to this transaction, backend and login, and the database re-verifies it and reads
  * actual membership on every protected statement. No raw principal, tenant or access-mode setting grants access.
- * No transaction-local tenant setting is written here. Every authenticated application policy reads the verified grant (migrations 028 to
- * 031). Raw tenant-setting policies remain only on agent, messaging and orchestrator tables, which no authenticated route uses (B1.6).
+ * No transaction-local tenant setting is written here. The application and authority policies read the verified grant (migrations 028 to
+ * 031). Raw tenant-setting policies remain only for distributed and fixture workloads (orchestrator, operator, retrieval, fixture and
+ * ingestion roles, migrations 016 to 028); no runtime login used here is granted them (B1.6), and each is scoped to its own phase.
  */
 export async function withAuthenticatedTransaction<T>(pool: Pool, principal: VerifiedPrincipal,
   requestedTenant: string, permission: Permission, operation: (client: PoolClient) => Promise<T>): Promise<T> {
