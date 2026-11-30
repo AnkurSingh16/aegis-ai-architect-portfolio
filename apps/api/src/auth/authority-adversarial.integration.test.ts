@@ -1417,5 +1417,64 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
   });
 });
 
-// Not yet implemented in this slice: the approval and cancellation race matrix with controlled transaction barriers, lease takeover
-// racing consumption, requeue racing transitions, and the migration-036 attempt-transition matrix. These are open, not passed.
+describe('B1.6 write-probe positive controls (same statement or row, legitimate identity or path)', () => {
+  it('approval update: a forged decision on a genuine pending row is refused; the production approver decides that same row (positive control)', async () => {
+    const approver = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-wp-approver');
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const now = new Date();
+    const { executionId } = await store.createExecution(north.tenantId, `b16-wp-${randomUUID()}`, 3, 'b16-write-probe');
+    const owner = `b16-wp-owner-${randomUUID()}`;
+    expect(await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 5 * 60 * 1000))).not.toBeNull();
+    const token = store.leaseCapability(executionId, owner);
+    expect(typeof token).toBe('string');
+    const approvals = createPostgresApprovalStore(app);
+    const approvalId = await approvals.create({ tenantId: north.tenantId, executionId, toolName: 'b16-wp-tool', actionDigest: 'd'.repeat(64),
+      identity: operator, expiresAt: new Date(now.getTime() + 10 * 60 * 1000), leaseToken: token! });
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
+
+    // Forged decision by the requester, on the genuine row. The transition guard requires a verified, non-requester decider.
+    const forged = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
+      return observe(client, "UPDATE aegis.tool_approvals SET status = 'approved', approved_by = 'forged-approver' WHERE approval_id = $1", [approvalId]);
+    });
+    expect(['denied_permission', 'refused_guard']).toContain(forged.outcome);
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
+
+    // Positive control: the same row is decided by a legitimate, different identity through the production path.
+    expect(await approvals.approve(approvalId, north.tenantId, approver)).toBe(true);
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'approved' });
+  }, 30_000);
+
+  it('checkpoint writes: the runtime login cannot insert a forged row or update a stored one; the production transition writes the legitimate row (positive control)', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const { executionId } = await store.createExecution(north.tenantId, `b16-wcp-${randomUUID()}`, 3, 'b16-write-probe');
+    const owner = `b16-wcp-owner-${randomUUID()}`;
+    const now = new Date();
+    const claimed = await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 5 * 60 * 1000));
+    expect(claimed).not.toBeNull();
+    await startAttempt(store, executionId, owner, claimed!, now);
+    // Positive control: the production state change wrote exactly the legitimate checkpoint.
+    const stored = async () => (await admin.query<{ seq: number; state: string }>(
+      'SELECT seq, state FROM aegis.workflow_checkpoints WHERE execution_id = $1 ORDER BY seq', [executionId])).rows;
+    expect(await stored()).toEqual([{ seq: 1, state: 'running' }]);
+
+    const forgedInsert = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
+      return observe(client, `INSERT INTO aegis.workflow_checkpoints (execution_id, tenant_id, seq, state, attempts)
+        VALUES ($1, $2, 999, 'succeeded', 9)`, [executionId, north.tenantId]);
+    });
+    expect(forgedInsert.outcome).toBe('denied_permission');
+    const forgedUpdate = await rawTxn(app, async (client) => {
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
+      return observe(client, "UPDATE aegis.workflow_checkpoints SET state = 'succeeded' WHERE execution_id = $1 AND seq = 1", [executionId]);
+    });
+    expect(forgedUpdate.outcome).toBe('denied_permission');
+    expect(await stored()).toEqual([{ seq: 1, state: 'running' }]);
+
+    // Catalogue positive control: the authority owner holds UPDATE on checkpoints and the runtime login does not, so the denial is privilege.
+    const grants = await admin.query<{ owner_update: boolean; app_update: boolean }>(
+      `SELECT has_table_privilege('aegis_authority_owner', 'aegis.workflow_checkpoints', 'UPDATE') AS owner_update,
+              has_table_privilege('aegis_app', 'aegis.workflow_checkpoints', 'UPDATE') AS app_update`);
+    expect(grants.rows[0]).toEqual({ owner_update: true, app_update: false });
+  }, 30_000);
+});
