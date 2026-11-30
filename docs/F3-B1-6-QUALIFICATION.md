@@ -1,6 +1,6 @@
 # F3 B1.6 adversarial qualification (in progress)
 
-Status: IN PROGRESS. B1.6 is not complete. F3 is not technically closed.
+Status: IN PROGRESS. B1.6 is not closed. F3 is not technically closed. No PASS is claimed for F3.
 
 This document records only what has been run in CI on an exact head. Items marked OPEN are not passed and must not be read as passed.
 
@@ -10,78 +10,84 @@ This document records only what has been run in CI on an exact head. Items marke
 | --- | --- |
 | Qualified B1.5 implementation | `cadec797d98d1d70af4e5ef5363aa262c9ee11b7` (run 46359804680, job 141652170755, success) |
 | B1.5 documentation | `f603208ed273641d149340836765419a1df5ddfa` (run 46360436880, success) |
-| Latest exact-head B1.6 evidence | `166a3a2175da776130676491582fea234606791a` (run 46405900320, success) |
-| PostgreSQL step at `166a3a2` | 607 passed, 11 skipped (the original environment-gated skips), 0 failed |
-| Adversarial file at `166a3a2` | `apps/api/src/auth/authority-adversarial.integration.test.ts`: 66 tests, all passing |
-| Unit and web at `166a3a2` | API 122 files and 1,187 tests passed; web 6 files and 75 tests passed |
+| Latest exact-head B1.6 evidence | `9f5e16b3d2c8ccc2ede43295224a340b1f886d6c` (run 46412441060, success) |
+| PostgreSQL step at `9f5e16b` | 615 passed, 11 skipped (the original environment-gated skips), 0 failed |
+| Adversarial file at `9f5e16b` | `apps/api/src/auth/authority-adversarial.integration.test.ts`: 74 tests, all passing |
+| Unit and web at `9f5e16b` | API 122 files and 1,187 tests passed; web 6 files and 75 tests passed; CI job success (includes the coverage step) |
 
-Earlier exact-head runs at B1.6 (not qualification):
+Exact-head runs at B1.6, with their results (none of the failed ones is evidence):
 
 | Head | Run | Result | Note |
 | --- | --- | --- | --- |
-| `e8775b1` | 46381573107 | success | 576 PostgreSQL passed, 35 adversarial tests |
-| `2656dab` | 46387900983 | success | 577 PostgreSQL passed, 36 adversarial tests (approval-path probe) |
-| `114ed2c` | 46404207985 | failure | nine lifecycle and matrix probes assumed the claim starts the attempt; corrected in `013d0b9` |
-| `013d0b9` | 46405055875 | failure | race post-condition assumed one lock order; catalogue found six `search_path` exceptions and three sequence grants; corrected in `166a3a2` |
+| `e8775b1` | 46381573107 | success | 576 PostgreSQL passed; 35 adversarial tests |
+| `2656dab` | 46387900983 | success | 577 PostgreSQL passed; 36 adversarial tests (approval-path probe) |
+| `166a3a2` | 46405900320 | success | 607 PostgreSQL passed; 66 adversarial tests |
+| `ff7c4f1` | 46406795666 | success | docs-only on top of `166a3a2` |
+| `114ed2c` | 46404207985 | failure | probes assumed the claim starts the attempt; corrected in `013d0b9` |
+| `013d0b9` | 46405055875 | failure | race post-condition assumed one lock order; catalogue exceptions |
+| `9b2c9f9` | 46407521956 | failure | stale migration count (36) in a unit test |
+| `abf0831` | 46407847152 | failure | stale migration counts in two integration tests; race setup |
+| `f2a97f8` | 46408963450 | failure | racing claims were never eligible when started; recovery used a revoked store |
+| `4f6f059` | (not run) | broken | a malformed line committed by mistake; repaired in `f2a97f8`. Not a qualification head |
+| `69f64a4` | 46409940305 | failure | settle-tracking added; takeover ordering still wrong |
+| `600ec6d` | 46410877542 | success | 615 PostgreSQL passed; 74 adversarial tests |
+| `eda3664` | 46411685258 | success | credential matrix exact outcomes and genuine-read controls |
+| `9f5e16b` | 46412441060 | success | exact head with migration-037 scope corrected and catalogue table check |
 
-Superseded and not evidence: `1518ead`, `a655d42`, `c1c51ef`, `937ed43`, `114ed2c`, `013d0b9`. Runs for `15bc71c` (docs only, success) and `9fe249a` and `1527cc5` (partial probe sets, not reviewed as qualification) are not used as evidence.
+Superseded and not evidence: `1518ead`, `a655d42`, `c1c51ef`, `937ed43`, and every failed head above.
 
 Local PostgreSQL is unavailable (Colima is stopped and must not be restarted). Every runtime result above comes from the GitHub Actions PostgreSQL step.
 
-## What the passing adversarial file establishes (runtime logins, separate sessions)
+## Passed at `9f5e16b` (runtime logins, separate sessions, stored-state checks)
 
-- **Assertion attacks**: no assertion, forged MAC, unknown key id, wrong audience, expired assertion (valid when issued, refused after the database clock passes expiry), wrong tenant, wrong issuer, wrong purpose, transaction replay, connection replay, session-pool cleanup, membership revocation between transactions, gateway login with an application assertion. Denials are classified as permission denied (42501), guard refused (P0001) or zero rows; other SQL errors fail the test.
-- **Authenticated transaction without the raw tenant setting**: `withAuthenticatedTransaction` reads its tenant through the verified grant with `aegis.tenant_id` unset.
-- **Approval path through the production store** (`2656dab`, passed at `166a3a2`): a real execution is created and claimed; the capability is obtained through `leaseCapability`; a real pending approval is created. Self-approval is refused; consumption before decision, with a forged token, with another execution's capability, and by a foreign tenant is refused; the valid path consumes exactly once. Each step is checked against stored state through the administrator.
-- **Lease capability lifecycle** (passed at `166a3a2`): wall-clock expiry (a valid capability is refused once the database clock passes the lease); takeover by another owner (old capability refused, new one accepted); same-label takeover (old capability refused); release (capability row deleted, released token refused); rollback (a claim in a rolled-back transaction leaves no lease or capability, and a later committed claim succeeds); restart (a new store instance holds no capability and the table stores only `token_digest`); membership revocation (a revoked starter cannot consume an approved approval); cross-tenant capability (refused); wrong owner label and empty token (refused).
-- **Attempt-transition and workflow invariants** (passed at `166a3a2`, runtime login, each refusal matched to its guard message): entering running without a lease; attempt count changes only when an attempt starts; retry schedule changes only with a state transition; error class and approval grant change only with a transition; illegal transition; terminal state cannot be reopened; forged approval reference refused; awaiting approval without an approval row refused by the table check (23514); cancellation reason and requester immutable after the first request; a cancelled execution cannot be recovered; recovery is bounded at the cap of ten attempts. The claim takes the lease but starts no attempt; the attempt start writes one checkpoint.
-- **Barrier races** (passed at `166a3a2`; administrator row locks queue runtime operations, and each release waits until the blocked sessions are observed in `pg_stat_activity`): two consumers race for one approval (exactly one consumes); a decision queued past wall-clock expiry is refused by database time (the approval stays pending); cancellation racing an approval request (for either lock order, no decision or consumption can follow a recorded cancellation). Serialization failure (40001) is accepted only as a refusal, and final state is checked independently.
-- **Effective privilege matrix** (runtime login catalogue, passed at `166a3a2`): no TRUNCATE, REFERENCES or TRIGGER on application or authority tables; no INSERT, UPDATE or DELETE on authority tables; no CREATE on the application, authority or public schemas; no UPDATE column privilege on identity and provenance columns of workflow and approval tables; every table with `tenant_id` has RLS enabled and forced; no default ACL grants to runtime roles; the runtime cannot execute application-schema definers directly; the runtime cannot disable triggers. Catalogue results for the role attributes, membership, definers in the authority schema, and policies are as listed in the earlier catalogue probes.
-- **Bounded migrated-test audit**: since `cadec797`, the workflow and security test files have not changed except the B1.6 probe file and `auth.test.ts`. The one assertion change in `auth.test.ts` replaces a positional check that the tenant setting is written with a check that it is never written and that `COMMIT` is last. That is an intentional behaviour change matching the code, not a weakening.
+- **Assertion attacks**: no assertion, forged MAC, unknown key id, wrong audience, expired assertion (refused after the database clock passes expiry), wrong tenant, wrong issuer, wrong purpose, transaction replay, connection replay, session-pool cleanup, membership revocation, gateway login with an application assertion. Denials are exact outcomes (zero rows, permission denied, guard refused); a same-tenant genuine read is the positive control in each test that has one.
+- **Approval path through the production store**: a real execution is created and claimed; the capability is obtained through the store accessor; a real pending approval is created. Self-approval, consumption before a decision, forged, foreign and cross-execution capabilities, and a foreign tenant are refused. The valid path consumes exactly once.
+- **Lease capability lifecycle**: wall-clock expiry; takeover by another owner; same-label takeover; release (capability row deleted); rollback (no lease or capability survives a rolled-back claim); restart (a new store holds no capability, and the table stores only `token_digest`); membership revocation; cross-tenant capability; wrong owner label and empty token.
+- **Attempt-transition and workflow invariants**: entering running without a lease; attempts change only when an attempt starts; retry schedule and error class change only with a transition; illegal and terminal transitions; forged approval reference; the awaiting-approval table check; cancellation immutability; cancelled execution not recoverable; bounded recovery at the cap of ten.
+- **Barrier races** (administrator row locks fix the order; each release waits until the expected sessions are observed in `pg_stat_activity`):
+  - two consumers for one approval (exactly one consumes);
+  - a decision queued past wall-clock expiry (refused by database time; approval stays pending);
+  - cancellation racing an approval request (no decision or consumption after a recorded cancellation, for either order);
+  - takeover queued behind a consumption (consumption first, one consumption, takeover follows);
+  - takeover committed before a queued consumption (consumption refused by its liveness check; positive control for the new holder);
+  - a claim that runs while a requeue is queued sees the failed state and takes no lease; the committed state is checked while the requeue is still queued; a claim after the commit succeeds.
+- **Checkpoint omission**: one checkpoint per committed state change at its version (seq 1 to 5 in the probe); a refused change writes none.
+- **Recovery identity**: the starter is immutable even for the administrator (the guard refuses the rewrite); a starter who loses membership cannot be recovered (store outcome `not_recoverable`, row unchanged).
+- **Effective privilege catalogue** (runtime login): no TRUNCATE, REFERENCES or TRIGGER on application and authority tables; no INSERT, UPDATE or DELETE on authority tables; no CREATE on the application, authority or public schemas; no UPDATE column privilege on identity and provenance columns; forced RLS on every table with `tenant_id`; no default ACL grants to runtime roles; no direct EXECUTE on application definers; no trigger disabling; the API login holds no table privilege on the three agent event tables (catalogue check) and cannot call nextval on their sequences.
+- **Sequence grants (migration 037)**: the API login held `USAGE` on the three agent event identity sequences (16/17) and `SELECT, INSERT` on the tables. Migration 018 had already revoked the table privileges. The effective change is the sequence revoke. Workload-role grants from 018 are unchanged, and the orchestrator login keeps its `nextval` (positive control in CI). The API process imports no writer of these tables.
+- **Definer search paths** (six exceptions, retained by decision, not remediated): see the next section.
 
-## Corrected findings
+## Definer search-path decisions
 
-- Aggregate count probes always return one row, so a row-count classifier reported invisible rows as allowed (fixed in `1518ead` to `7ff2935`).
-- The signer refuses to build an already-expired assertion, so the expiry probe issues a token that expires on the database clock (fixed in `7ff2935`).
-- Checkpoint and approval INSERT probes used non-existent columns (fixed in `7ff2935`).
-- The administrator approval seed was refused correctly by the `tool_approval_transition` trigger; the seed was removed (`e8775b1`).
-- The claim takes the lease and starts no attempt; the attempt starts with a transition to running that keeps the lease (`013d0b9` corrected nine probes that assumed otherwise).
-- The cancellation requester is the verified identity derived from the grant, not the supplied actor string. Expectations were corrected in `013d0b9`.
-- Migration 036 allows approval requests while a claim is pending (not only while running). Probes now use that model.
-- The tenant setting is no longer written by the authenticated transaction (`a655d42`). The earlier claim that agent and messaging raw-setting policies were open to `aegis_app` is withdrawn: migrations 018, 021, 022 and 028 retargeted them to orchestrator, operator and workload roles, and the inventory test checks that no runtime role has a raw-setting policy.
+Each of the six exceptions is a `SECURITY DEFINER` function that keeps the pin it was created with. The probe holds an exact allowlist of those pins. The allowlist is not a pass: a changed pin or a new exception fails the probe. Reasons, from reading each body:
 
-## Read-only security review (fresh reviewer on `013d0b9`)
+- `aegis.count_consumed_envelope` (018), `aegis.orchestrator_intake` (019, the latest definition), `aegis.refuse_request_consumption_after_cancel` (025, the latest), `aegis.orchestrator_cancellation_backlog` (025), `aegis.orchestrator_due_cancellations` (026, the latest): each refers to user objects only by schema-qualified name (`aegis.agent_executions`, `aegis.agent_database_roles`, `aegis.agent_grants`). Every other name is a catalogue function or keyword (`clock_timestamp`, `session_user`, `EXTRACT`, `COALESCE`, `GREATEST`, `LEAST`, `EXISTS`). The pin `pg_catalog, aegis` is the project standard checked at startup by `orchestration/messaging/cancellation-authority.ts`, so changing it is a coordinated code change, not a migration.
+- `aegis.record_case_change` (001, replaced in 028): pins `pg_catalog` only. Its body refers to `aegis.audit_events` by qualified name and to `aegis_authority.bound_grant` by qualified name; `current_setting`, `NULLIF`, `clock_timestamp` and `IS DISTINCT FROM` resolve in `pg_catalog`.
+- The temporary-function probe (see caveat) observed no redirection in this run. It does not by itself prove the pin is required. The argument for safety is name resolution, plus the fact that the aegis schema cannot be written by aegis_app (tested for aegis_app only).
 
-Scope: `transaction.ts`, the new probe file and the `auth.test.ts` change. No PostgreSQL was available to the reviewer, so database behaviour was not verified by it. In-scope findings were addressed in `166a3a2`:
+## Caveats recorded from the review of `eda3664`
 
-- Conditional assertion in the cancellation race: replaced with a post-condition that holds for either lock order.
-- A failing token inequality could print a capability value: compared as a boolean.
-- `toBeDefined()` on refusal helpers was vacuous: replaced with explicit refusal classes.
-
-Residual review points, not yet addressed:
-
-- Several matrix probes assert `not.toBe('allowed')` without a same-shape positive control in the same test. Each is intended to be paired with a control or to assert the specific outcome.
-- Refusal classes are broad (42501, P0001, and 40001 in races). Only the matrix and some races match a specific rule.
+- The temporary-function probe is runtime observation, not proof of a pin. Its early return when the runtime login cannot create a temporary function records that refusal, not a shadow result.
+- Four write probes (forged insert and update of approvals and checkpoints, and the refused checkpoint update) keep the exact-set denial check without a same-shape positive control. Their positive controls are elsewhere in the file.
+- `waitForBlocked` counts any lock waiter in the database. The integration config sets `fileParallelism: false`, so that is acceptable here, and the lock-order assertions are checked through final state.
+- Error messages in the lock-wait diagnostic are truncated to 60 characters and are not filtered. No parameter or capability value is in that text (parameters are bound), but a message is not a guarantee.
+- Refusal classes are broad in the races (42501, P0001, 40001). The matrix tests match guard messages; the races match only the class.
 
 ## OPEN (not passed)
 
-1. **Takeover racing consumption** and **requeue racing a transition**: not yet probed with barriers.
-2. **Checkpoint omission** and **recovery of an unowned historical execution**: not probed. An unowned row cannot be created through the production path, so this needs a justified approach rather than an administrator seed.
-3. **Effective-privilege residuals found by CI and recorded as exact allowlists, not passed:**
-   - The runtime login holds `USAGE` on three agent event-id sequences (`agent_execution_events_event_id_seq`, `agent_message_events_event_id_seq`, `agent_outbox_actions_action_id_seq`). They likely back identity defaults used by legitimate inserts, so revoking them is a functional change that needs its own review.
-   - Six application-schema `SECURITY DEFINER` functions do not pin `search_path` to `pg_catalog, pg_temp`: `aegis.count_consumed_envelope`, `aegis.orchestrator_intake`, `aegis.refuse_request_consumption_after_cancel`, `aegis.orchestrator_cancellation_backlog`, `aegis.orchestrator_due_cancellations` (pinned to `pg_catalog, aegis`), and `aegis.record_case_change` (pinned to `pg_catalog` only). Remediation is a separate additive migration, to be checked against each body's unqualified references.
-   - Indirect access through every reachable definer is not exhaustively probed.
-4. **Weak-control pairing** noted in the residual review above.
-5. **Repository-required security review of the final head** has not been run; the review above was on `013d0b9`.
-6. **Documents not yet updated in this pass**: `docs/F3-AUTHORITY-INVENTORY.md`, `docs/F3-B1-5-ENFORCEMENT.md`, and the PR #84 description. They must be updated with the exact SHAs and run IDs above before any acceptance claim.
+1. **Indirect access through every reachable definer**: not exhaustively probed. The direct-execute and search-path checks are done; a full reachability walk of definer-reachable objects is not.
+2. **Same-shape positive controls for the four write probes** (listed above).
+3. **Repository security review of the final head**: a read-only review ran on `eda3664` (findings addressed in `9f5e16b`, except the doc update and the broad-class note). A review of `9f5e16b` itself has not been run.
+4. **Documents not yet updated in this pass**: `docs/F3-AUTHORITY-INVENTORY.md`, `docs/F3-B1-5-ENFORCEMENT.md`, and the PR #84 description. They must be updated with the exact SHAs and run IDs above before any acceptance claim. They have not been edited here.
+5. **Coverage thresholds and the build, whitespace and Auth0 Terraform checks**: the CI job passed at `9f5e16b`. The individual gates were not re-run locally in this pass.
 
-## Residual scope owned by Phase B2 (not part of F3 acceptance)
+## Residual scope owned by later phases (not part of B1.6 acceptance)
 
 - F4: distributed participant, orchestrator, sender and dispatcher authority, including raw-setting policies on orchestrator, operator and retrieval roles.
-- F2: fixture role, including the migration 020 fixture policies that read the raw setting and the fixture credentials.
+- F2: fixture role, including migration 020 fixture policies that read the raw setting and the fixture credentials.
 - F7: ingestion role, including catalogue access-mode policies.
 - T2: trusted-process and signing-key compromise, separately scoped and not closed by F3.
 
 ## Acceptance status
 
-F3 technical PASS: NOT CLAIMED. The B1.6 acceptance criteria are not met while items 1 to 6 above are open.
+F3 technical PASS: NOT CLAIMED. B1.6 is not closed while items 1 to 5 above are open. F2, F4 and F7 have not been started in this pass.
