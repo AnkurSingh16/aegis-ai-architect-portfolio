@@ -1432,12 +1432,12 @@ describe('B1.6 write-probe positive controls (same statement or row, legitimate 
       identity: operator, expiresAt: new Date(now.getTime() + 10 * 60 * 1000), leaseToken: token! });
     expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
 
-    // Forged decision by the requester, on the genuine row. The transition guard requires a verified, non-requester decider.
-    const forged = await rawTxn(app, async (client) => {
-      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
-      return observe(client, "UPDATE aegis.tool_approvals SET status = 'approved', approved_by = 'forged-approver' WHERE approval_id = $1", [approvalId]);
-    });
-    expect(['denied_permission', 'refused_guard']).toContain(forged.outcome);
+    // Decision by the requester, on the genuine row, under the decider purpose (approval_decide): the transition guard refuses the
+    // requester as decider. Asserting the guard's own message separates this rule from a wrong-purpose or privilege denial.
+    const forged = await rawAttempt(operator, 'approval_decide', null,
+      "UPDATE aegis.tool_approvals SET status = 'approved', approved_by = 'forged-approver' WHERE approval_id = $1", [approvalId]);
+    expect(forged.code).toBe('42501');
+    expect(forged.message).toMatch(/tool approval decider refused/);
     expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
 
     // Positive control: the same row is decided by a legitimate, different identity through the production path.
