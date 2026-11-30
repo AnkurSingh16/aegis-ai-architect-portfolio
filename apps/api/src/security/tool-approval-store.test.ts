@@ -48,7 +48,7 @@ describe('postgres approval store (unit, fake client)', () => {
     await store.get(APPROVAL, TENANT, REQUESTER);
     await store.consume({ approvalId: APPROVAL, tenantId: TENANT, executionId: EXECUTION, toolName: 'case.close', actionDigest: 'a'.repeat(64), identity: REQUESTER });
     expect(events).toEqual(['BEGIN', 'assertion', 'COMMIT', 'BEGIN', 'assertion', 'COMMIT']);
-    expect(calls.map((c) => c.values[1])).toEqual([TENANT, TENANT]);
+    expect(calls).toHaveLength(2);
   });
 
   it('maps a stored row to an approval record', async () => {
@@ -70,30 +70,27 @@ describe('postgres approval store (unit, fake client)', () => {
     expect(await createPostgresApprovalStore(pool).get(APPROVAL, OTHER, REQUESTER)).toBeUndefined();
   });
 
-  it('consumes atomically: true only when exactly one row changed, with every binding condition in the one statement', async () => {
+  it('consumes through one definer operation: the approval, execution, tool and digest are all bound in that call', async () => {
     const request = { approvalId: APPROVAL, tenantId: TENANT, executionId: EXECUTION, toolName: 'case.close', actionDigest: 'a'.repeat(64), identity: REQUESTER };
-    const won = fakePool(() => ({ rows: [{ approval_id: APPROVAL }], rowCount: 1 }));
+    const won = fakePool(() => ({ rows: [{ ok: true }], rowCount: 1 }));
     expect(await createPostgresApprovalStore(won.pool).consume(request)).toBe(true);
     expect(won.calls).toHaveLength(1);
-    expect(won.calls[0]!.text).toMatch(/SET status = 'consumed'/);
-    expect(won.calls[0]!.text).toMatch(/execution_id = \$3 AND tool_name = \$4 AND action_digest = \$5/);
-    // Expiry is decided by the database clock, not by a value the caller supplies.
-    expect(won.calls[0]!.text).toMatch(/status = 'approved' AND expires_at > clock_timestamp\(\)/);
-    expect(won.calls[0]!.values).toEqual([APPROVAL, TENANT, EXECUTION, 'case.close', 'a'.repeat(64)]);
+    expect(won.calls[0]!.text).toMatch(/aegis_authority\.approval_consume\(\$1, \$2, \$3, \$4\)/);
+    expect(won.calls[0]!.values).toEqual([APPROVAL, EXECUTION, 'case.close', 'a'.repeat(64)]);
 
-    const lost = fakePool(() => ({ rows: [], rowCount: 0 }));
+    const lost = fakePool(() => ({ rows: [{ ok: false }], rowCount: 1 }));
     expect(await createPostgresApprovalStore(lost.pool).consume(request)).toBe(false);
   });
 
-  it('approves only pending requests, and the database decides who may decide', async () => {
-    const { pool, calls } = fakePool(() => ({ rows: [], rowCount: 1 }));
+  it('decides through the definer operation; the database decides who may decide', async () => {
+    const { pool, calls } = fakePool(() => ({ rows: [{ ok: true }], rowCount: 1 }));
     expect(await createPostgresApprovalStore(pool).approve(APPROVAL, TENANT, REVIEWER)).toBe(true);
-    expect(calls[0]!.text).toMatch(/status = 'pending'/);
-    expect(calls[0]!.values).toEqual([APPROVAL, TENANT]);
+    expect(calls[0]!.text).toMatch(/approval_decide/);
+    expect(calls[0]!.values).toEqual([APPROVAL, 'approved']);
   });
 
   it('reports a refused decision (for example self-approval) as false', async () => {
-    const { pool } = fakePool(() => ({ rows: [], rowCount: 0 }));
+    const { pool } = fakePool(() => ({ rows: [{ ok: false }], rowCount: 1 }));
     expect(await createPostgresApprovalStore(pool).approve(APPROVAL, TENANT, REQUESTER)).toBe(false);
     expect(await createPostgresApprovalStore(pool).reject(APPROVAL, TENANT, REQUESTER)).toBe(false);
   });
@@ -104,8 +101,8 @@ describe('postgres approval store (unit, fake client)', () => {
       tenantId: TENANT, executionId: EXECUTION, toolName: 'case.close', actionDigest: 'b'.repeat(64), identity: REQUESTER, expiresAt: NOW,
     });
     expect(id).toBe(APPROVAL);
-    expect(calls[0]!.text).toMatch(/'pending'/);
-    expect(calls[0]!.values).toEqual([TENANT, EXECUTION, 'case.close', 'b'.repeat(64), 'user-1', NOW]);
+    expect(calls[0]!.text).toMatch(/aegis_authority\.approval_request/);
+    expect(calls[0]!.values).toEqual([EXECUTION, 'case.close', 'b'.repeat(64), NOW]);
   });
 
   it('rejects malformed identifiers and digests before any connection is used', async () => {

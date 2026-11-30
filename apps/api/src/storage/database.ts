@@ -32,11 +32,31 @@ export async function verifyRuntimeRole(pool: Pool): Promise<void> {
       AND NOT has_any_column_privilege(current_user, 'aegis.memberships', 'INSERT,UPDATE,REFERENCES')
       AND (SELECT count(*) = 25 AND bool_and(t.relrowsecurity AND t.relforcerowsecurity AND t.relowner <> r.oid)
         FROM aegis_tables t JOIN expected_tables e ON e.name = t.relname)
-      -- Migration 033: the application login has no direct access to rate-limit buckets. Takes go through take_rate_token only.
+      -- Migrations 033 and 034: no direct application access to rate-limit buckets or policy; takes go through take_rate_token only.
       AND NOT has_table_privilege(current_user, 'aegis.rate_limit_buckets', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
       AND NOT has_any_column_privilege(current_user, 'aegis.rate_limit_buckets', 'INSERT,UPDATE,REFERENCES')
-      AND has_function_privilege(current_user, 'aegis_authority.take_rate_token(text)', 'EXECUTE')
-      AND has_function_privilege(current_user, 'aegis_authority.workflow_find_start(text)', 'EXECUTE')
+      AND NOT has_table_privilege(current_user, 'aegis_authority.rate_limit_policy', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      AND NOT has_table_privilege(current_user, 'aegis_authority.rate_limit_bucket_keys', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      AND NOT has_table_privilege(current_user, 'aegis_authority.workflow_lease_capabilities', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      AND NOT EXISTS (SELECT 1 FROM unnest(ARRAY[
+          'aegis_authority.workflow_create_execution(text,integer,text)',
+          'aegis_authority.workflow_claim(uuid,text,integer)',
+          'aegis_authority.approval_request(uuid,text,text,timestamptz)',
+          'aegis_authority.approval_decide(uuid,text)',
+          'aegis_authority.approval_consume(uuid,uuid,text,text)',
+          'aegis_authority.take_rate_token(text)',
+          'aegis_authority.workflow_recoverable(uuid)']) AS sig(s)
+        CROSS JOIN LATERAL (SELECT to_regprocedure(sig.s) AS oid) r
+        LEFT JOIN pg_proc p ON p.oid = r.oid
+        WHERE p.oid IS NULL OR p.proowner IS DISTINCT FROM 'aegis_authority_owner'::regrole OR NOT p.prosecdef
+          OR NOT (p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp'])
+          OR NOT has_function_privilege(current_user, p.oid, 'EXECUTE')
+          OR EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) x
+                      WHERE x.privilege_type = 'EXECUTE'
+                        AND x.grantee NOT IN (0, 'aegis_app'::regrole::oid, 'aegis_authority_owner'::regrole::oid)))
+      AND NOT EXISTS (SELECT 1 FROM pg_proc p
+        WHERE p.proname = 'workflow_find_start' AND p.pronamespace = 'aegis_authority'::regnamespace)
+      AND NOT has_function_privilege(current_user, 'aegis.workflow_execution_guard()', 'EXECUTE')
       AND has_function_privilege(current_user, 'aegis_authority.workflow_recoverable(uuid)', 'EXECUTE')
       AND NOT has_function_privilege(current_user, 'aegis.workflow_execution_guard()', 'EXECUTE')
       AND NOT EXISTS (SELECT 1 FROM expected_tables e WHERE NOT EXISTS
@@ -87,32 +107,24 @@ export async function verifyRuntimeRole(pool: Pool): Promise<void> {
       AND NOT has_any_column_privilege(current_user, 'aegis.chunk_embeddings', 'UPDATE,REFERENCES')
       AND has_table_privilege(current_user, 'aegis.workflow_executions', 'SELECT')
       AND NOT has_table_privilege(current_user, 'aegis.workflow_executions', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-      AND NOT has_any_column_privilege(current_user, 'aegis.workflow_executions', 'REFERENCES')
+      AND NOT has_any_column_privilege(current_user, 'aegis.workflow_executions', 'INSERT,REFERENCES')
       AND has_column_privilege(current_user, 'aegis.workflow_executions', 'lease_owner', 'UPDATE')
+      AND has_column_privilege(current_user, 'aegis.workflow_executions', 'recovery_reason', 'UPDATE')
       AND NOT has_column_privilege(current_user, 'aegis.workflow_executions', 'tenant_id', 'UPDATE')
       AND NOT has_column_privilege(current_user, 'aegis.workflow_executions', 'idempotency_key', 'UPDATE')
-      AND has_column_privilege(current_user, 'aegis.workflow_executions', 'correlation_id', 'INSERT')
       AND NOT has_column_privilege(current_user, 'aegis.workflow_executions', 'correlation_id', 'UPDATE')
       AND NOT has_column_privilege(current_user, 'aegis.workflow_executions', 'max_attempts', 'UPDATE')
+      AND NOT has_column_privilege(current_user, 'aegis.workflow_executions', 'started_by_ref', 'UPDATE')
+      AND NOT has_column_privilege(current_user, 'aegis.workflow_executions', 'started_by_subject', 'UPDATE')
+      AND NOT has_column_privilege(current_user, 'aegis.workflow_executions', 'cancel_requested_by_ref', 'UPDATE')
+      AND NOT has_column_privilege(current_user, 'aegis.workflow_executions', 'recovery_by_ref', 'UPDATE')
+      AND NOT has_column_privilege(current_user, 'aegis.workflow_executions', 'recovery_by_subject', 'UPDATE')
       AND has_table_privilege(current_user, 'aegis.workflow_checkpoints', 'SELECT')
-      AND NOT has_table_privilege(current_user, 'aegis.workflow_checkpoints', 'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-      AND NOT has_any_column_privilege(current_user, 'aegis.workflow_checkpoints', 'UPDATE,REFERENCES')
-      AND has_column_privilege(current_user, 'aegis.workflow_checkpoints', 'seq', 'INSERT')
-      AND has_column_privilege(current_user, 'aegis.workflow_checkpoints', 'actor', 'INSERT')
-      AND has_column_privilege(current_user, 'aegis.workflow_checkpoints', 'reason', 'INSERT')
-      AND NOT has_column_privilege(current_user, 'aegis.workflow_checkpoints', 'actor', 'UPDATE')
-      AND NOT has_column_privilege(current_user, 'aegis.workflow_checkpoints', 'reason', 'UPDATE')
+      AND NOT has_table_privilege(current_user, 'aegis.workflow_checkpoints', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      AND NOT has_any_column_privilege(current_user, 'aegis.workflow_checkpoints', 'INSERT,UPDATE,REFERENCES')
+      AND has_table_privilege(current_user, 'aegis.tool_approvals', 'SELECT')
       AND NOT has_table_privilege(current_user, 'aegis.tool_approvals', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-      AND NOT has_any_column_privilege(current_user, 'aegis.tool_approvals', 'REFERENCES')
-      AND has_column_privilege(current_user, 'aegis.tool_approvals', 'tenant_id', 'INSERT')
-      AND has_column_privilege(current_user, 'aegis.tool_approvals', 'status', 'UPDATE')
-      AND has_column_privilege(current_user, 'aegis.tool_approvals', 'approved_by', 'UPDATE')
-      AND NOT EXISTS (SELECT 1 FROM pg_attribute a
-        WHERE a.attrelid = 'aegis.tool_approvals'::regclass AND a.attnum > 0 AND NOT a.attisdropped
-          AND ((has_column_privilege(current_user, a.attrelid, a.attnum, 'INSERT')
-              AND a.attname NOT IN ('tenant_id', 'tool_name', 'action_digest', 'status', 'requested_by', 'expires_at'))
-            OR (has_column_privilege(current_user, a.attrelid, a.attnum, 'UPDATE')
-              AND a.attname NOT IN ('status', 'approved_by', 'decided_at', 'consumed_at'))))
+      AND NOT has_any_column_privilege(current_user, 'aegis.tool_approvals', 'INSERT,UPDATE,REFERENCES')
       AND NOT EXISTS (SELECT 1 FROM pg_class c, LATERAL aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) x
         WHERE c.oid = 'aegis.case_reviews'::regclass AND x.grantee = 0)
       AND NOT EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = 'aegis.case_reviews'::regclass

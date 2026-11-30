@@ -87,6 +87,13 @@ interface ExecutionDbRow extends Record<string, unknown> {
 const SELECT_EXECUTION = `execution_id, state, attempts, max_attempts, version, next_attempt_at,
   cancel_requested, approval_id, approval_granted, last_error_class, correlation_id, cancel_requested_by, cancel_reason`;
 
+interface ClaimDbRow extends Record<string, unknown> {
+  r_lease_token: string; r_state: ExecutionState; r_attempts: number; r_max_attempts: number; r_version: number;
+  r_next_attempt_at: Date | null; r_cancel_requested: boolean; r_approval_id: string | null; r_approval_granted: boolean;
+  r_last_error_class: ExecutionRow['lastErrorClass']; r_correlation_id: string | null; r_cancel_requested_by: string | null;
+  r_cancel_reason: string | null; r_lease_expires_at: Date;
+}
+
 const toRow = (row: ExecutionDbRow): ExecutionRow => ({
   executionId: row.execution_id, state: row.state, attempts: row.attempts, maxAttempts: row.max_attempts,
   version: row.version, nextAttemptAt: row.next_attempt_at, cancelRequested: row.cancel_requested,
@@ -125,44 +132,49 @@ export interface DurableStoreHooks {
  * database's: a caller-supplied time never grants a lease or an expiry.
  */
 export function createDurableStore(run: AuthorisedRunner, hooks: DurableStoreHooks = {}) {
+  /** Capability tokens this store instance obtained from claims, by execution. Held in memory only; never persisted or returned. */
+  const leases = new Map<string, { owner: string; token: string }>();
   return {
     /** Idempotent on (tenant, key): a repeated request returns the existing execution with created = false. */
+    /**
+     * Idempotent creation through one definer operation (migration 034). It returns the existing execution only to the principal that started
+     * it. Any other holder of the key, including a historical unowned row, gets IdempotencyConflictError and no identifier.
+     */
     async createExecution(tenantId: string, idempotencyKey: string, maxAttempts: number, correlationId: string | null = null): Promise<{ executionId: string; created: boolean }> {
       assertUuid(tenantId, 'tenantId');
       if (idempotencyKey.length === 0 || idempotencyKey.length > 200) throw new RangeError('idempotency key must be 1 to 200 characters');
       return run(tenantId, 'workflow_start', async (client) => {
-        const inserted = await client.query<{ execution_id: string }>(
-          `INSERT INTO aegis.workflow_executions (tenant_id, idempotency_key, state, max_attempts, correlation_id)
-           VALUES ($1, $2, 'pending', $3, $4) ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING execution_id`,
-          [tenantId, idempotencyKey, maxAttempts, correlationId],
+        const result = await client.query<{ r_execution_id: string | null; r_created: boolean }>(
+          'SELECT r_execution_id, r_created FROM aegis_authority.workflow_create_execution($1, $2, $3)',
+          [idempotencyKey, maxAttempts, correlationId],
         );
-        if (inserted.rows[0]) return { executionId: inserted.rows[0].execution_id, created: true };
-        const found = await client.query<{ execution_id: string | null; owned: boolean }>(
-          'SELECT execution_id, owned FROM aegis_authority.workflow_find_start($1)', [idempotencyKey],
-        );
-        const row = found.rows[0];
-        if (!row || !row.owned || row.execution_id === null) throw new IdempotencyConflictError('idempotency key is in use');
-        return { executionId: row.execution_id, created: false };
+        const row = result.rows[0];
+        if (!row || row.r_execution_id === null) throw new IdempotencyConflictError('idempotency key is in use');
+        return { executionId: row.r_execution_id, created: row.r_created };
       });
     },
 
-    /** Takes the lease only if nobody holds an unexpired one and the attempt is due. Returns null otherwise. */
+    /**
+     * Takes the lease through the claim operation (migration 034). The database decides eligibility in its own clock, under a row lock, and
+     * returns a capability token that only this process holds. The token is kept in memory for this store instance and presented on the
+     * attempt's transitions. A takeover of an expired lease yields a new token, so the earlier holder cannot continue.
+     */
     async claim(executionId: string, tenantId: string, owner: string, now: Date, leaseExpiresAt: Date): Promise<ExecutionRow | null> {
       assertUuid(executionId, 'executionId');
       assertUuid(tenantId, 'tenantId');
+      const leaseMs = leaseExpiresAt.getTime() - now.getTime();
+      if (!Number.isInteger(leaseMs) || leaseMs < 1000 || leaseMs > 300_000) throw new RangeError('lease duration must be 1 to 300 seconds');
       return run(tenantId, 'workflow_drive', async (client) => {
-        await client.query("SELECT set_config('aegis.lease_owner', $1, true)", [owner]);
-        const result = await client.query<ExecutionDbRow>(
-          `UPDATE aegis.workflow_executions
-              SET lease_owner = $3, lease_expires_at = $5, updated_at = $4
-            WHERE execution_id = $1 AND tenant_id = $2
-              AND state IN ('pending', 'retry_wait', 'running')
-              AND (lease_expires_at IS NULL OR lease_expires_at <= $4)
-              AND (next_attempt_at IS NULL OR next_attempt_at <= $4)
-            RETURNING ${SELECT_EXECUTION}`,
-          [executionId, tenantId, owner, now, leaseExpiresAt],
-        );
-        return result.rows[0] ? toRow(result.rows[0]) : null;
+        const result = await client.query<ClaimDbRow>('SELECT * FROM aegis_authority.workflow_claim($1, $2, $3)', [executionId, owner, leaseMs]);
+        const row = result.rows[0];
+        if (!row) return null;
+        leases.set(executionId, { owner, token: row.r_lease_token });
+        return {
+          executionId, state: row.r_state, attempts: row.r_attempts, maxAttempts: row.r_max_attempts, version: row.r_version,
+          nextAttemptAt: row.r_next_attempt_at, cancelRequested: row.r_cancel_requested, approvalId: row.r_approval_id,
+          approvalGranted: row.r_approval_granted, lastErrorClass: row.r_last_error_class, correlationId: row.r_correlation_id,
+          cancelRequestedBy: row.r_cancel_requested_by, cancelReason: row.r_cancel_reason,
+        };
       });
     },
 
@@ -172,7 +184,9 @@ export function createDurableStore(run: AuthorisedRunner, hooks: DurableStoreHoo
       assertUuid(input.tenantId, 'tenantId');
       const approval = approvalColumns(input.approval);
       return run(input.tenantId, 'workflow_drive', async (client) => {
-        await client.query("SELECT set_config('aegis.lease_owner', $1, true)", [input.owner]);
+        // The lease capability is presented only by the holder that obtained it. Anything else presents an empty value.
+        const held = leases.get(input.executionId);
+        await client.query("SELECT set_config('aegis.lease_token', $1, true)", [held && held.owner === input.owner ? held.token : '']);
         const updated = await client.query<{ version: number }>(
           `UPDATE aegis.workflow_executions
               SET state = $4, attempts = $5, next_attempt_at = $6, last_error_class = $7,
@@ -190,15 +204,8 @@ export function createDurableStore(run: AuthorisedRunner, hooks: DurableStoreHoo
         );
         const version = updated.rows[0]?.version;
         if (version === undefined) throw new StaleLeaseError('execution lease or version is stale');
-        // A cancelled checkpoint carries who asked for the cancellation and why. Other checkpoints carry neither.
-        await client.query(
-          `INSERT INTO aegis.workflow_checkpoints (execution_id, tenant_id, seq, state, attempts, actor, reason)
-           SELECT $1, $2, $3, $4, $5,
-                  CASE WHEN $4 = 'cancelled' THEN cancel_requested_by END,
-                  CASE WHEN $4 = 'cancelled' THEN cancel_reason END
-             FROM aegis.workflow_executions WHERE execution_id = $1 AND tenant_id = $2`,
-          [input.executionId, input.tenantId, version, input.state, input.attempts],
-        );
+        // The checkpoint for this state change is written by the same statement (database trigger, migration 034).
+        if (!input.keepLease) leases.delete(input.executionId);
         return version;
       });
     },
@@ -253,11 +260,7 @@ export function createDurableStore(run: AuthorisedRunner, hooks: DurableStoreHoo
           await recordRequest();
           return 'cancel_requested';
         }
-        await client.query(
-          `INSERT INTO aegis.workflow_checkpoints (execution_id, tenant_id, seq, state, attempts, actor, reason)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [executionId, tenantId, version, 'cancelled', row.attempts, actor, reason],
-        );
+        // The cancelled checkpoint is written by the database in the same statement.
         return 'cancelled';
       });
     },
@@ -301,13 +304,8 @@ export function createDurableStore(run: AuthorisedRunner, hooks: DurableStoreHoo
             RETURNING version, attempts`,
           [executionId, tenantId, expectedVersion, nextState, outcome === 'granted', now],
         );
-        const row = updated.rows[0];
-        if (!row) return false;
-        await client.query(
-          'INSERT INTO aegis.workflow_checkpoints (execution_id, tenant_id, seq, state, attempts) VALUES ($1, $2, $3, $4, $5)',
-          [executionId, tenantId, row.version, nextState, row.attempts],
-        );
-        return true;
+        // The checkpoint for this transition is written by the database in the same statement.
+        return updated.rows[0] !== undefined;
       });
     },
 
@@ -341,6 +339,8 @@ export function createDurableStore(run: AuthorisedRunner, hooks: DurableStoreHoo
      * next permanent failure ends it as before.
      */
     async requeue(executionId: string, tenantId: string, actor: string, reason: string, now: Date): Promise<RequeueOutcome> {
+      // The actor is the verified operator, derived by the database from the bound grant; the parameter is kept for callers and is not trusted.
+      void actor;
       assertUuid(executionId, 'executionId');
       assertUuid(tenantId, 'tenantId');
       if (actor.length === 0 || actor.length > 256) throw new RangeError('actor must be 1 to 256 characters');
@@ -351,11 +351,11 @@ export function createDurableStore(run: AuthorisedRunner, hooks: DurableStoreHoo
         const moved = await client.query<{ version: number; attempts: number }>(
           `UPDATE aegis.workflow_executions
               SET state = 'retry_wait', next_attempt_at = $3, lease_owner = NULL, lease_expires_at = NULL,
-                  version = version + 1, updated_at = $3
+                  version = version + 1, updated_at = $3, recovery_reason = $4
             WHERE execution_id = $1 AND tenant_id = $2 AND state = 'failed' AND cancel_requested = false
               AND aegis_authority.workflow_recoverable(execution_id)
             RETURNING version, attempts`,
-          [executionId, tenantId, now],
+          [executionId, tenantId, now, reason],
         );
         const row = moved.rows[0];
         if (!row) {
@@ -369,11 +369,7 @@ export function createDurableStore(run: AuthorisedRunner, hooks: DurableStoreHoo
           if (current.state !== 'failed') return { outcome: 'not_failed' };
           return { outcome: 'not_recoverable' };
         }
-        await client.query(
-          `INSERT INTO aegis.workflow_checkpoints (execution_id, tenant_id, seq, state, attempts, actor, reason)
-           VALUES ($1, $2, $3, 'retry_wait', $4, $5, $6)`,
-          [executionId, tenantId, row.version, row.attempts, actor, reason],
-        );
+        // The recovery checkpoint names the verified operator and the reason, written by the database in the same statement.
         return { outcome: 'requeued', version: row.version, attempts: row.attempts };
       });
     },

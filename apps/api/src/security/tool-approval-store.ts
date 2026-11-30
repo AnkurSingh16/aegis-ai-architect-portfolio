@@ -85,27 +85,23 @@ export function createPostgresApprovalStore(pool: Pool): ApprovalStore & Approva
       if (request.toolName.length === 0 || request.toolName.length > 120) throw new RangeError('toolName must be 1 to 120 characters');
       if (!/^[0-9a-f]{64}$/.test(request.actionDigest)) throw new RangeError('actionDigest must be a SHA-256 hex digest');
       return authorisedRunner(pool, request.identity)(request.tenantId, 'workflow_drive', async (client) => {
-        // One statement: the approval, the execution, the tool, the digest, the requester, the status and the database-clock expiry are
-        // all checked together. A second consumer finds no row (exactly once).
-        const result = await client.query<{ approval_id: string }>(
-          `UPDATE aegis.tool_approvals SET status = 'consumed'
-            WHERE approval_id = $1 AND tenant_id = $2 AND execution_id = $3 AND tool_name = $4 AND action_digest = $5
-              AND status = 'approved' AND expires_at > clock_timestamp()
-            RETURNING approval_id`,
-          [request.approvalId, request.tenantId, request.executionId, request.toolName, request.actionDigest],
+        // One definer statement checks every condition (migration 034) and consumes exactly once.
+        const result = await client.query<{ ok: boolean }>(
+          'SELECT aegis_authority.approval_consume($1, $2, $3, $4) AS ok',
+          [request.approvalId, request.executionId, request.toolName, request.actionDigest],
         );
-        return (result.rowCount ?? 0) === 1;
+        return result.rows[0]?.ok === true;
       });
     },
 
     async create(input) {
       assertUuid(input.tenantId, 'tenantId');
       assertUuid(input.executionId, 'executionId');
+      // Migration 034: one definer operation. It requires a live attempt of the verified requester's own execution.
       return authorisedRunner(pool, input.identity)(input.tenantId, 'workflow_drive', async (client) => {
         const result = await client.query<{ approval_id: string }>(
-          `INSERT INTO aegis.tool_approvals (tenant_id, execution_id, tool_name, action_digest, status, requested_by, expires_at)
-           VALUES ($1, $2, $3, $4, 'pending', $5, $6) RETURNING approval_id`,
-          [input.tenantId, input.executionId, input.toolName, input.actionDigest, input.identity.subject, input.expiresAt],
+          'SELECT aegis_authority.approval_request($1, $2, $3, $4) AS approval_id',
+          [input.executionId, input.toolName, input.actionDigest, input.expiresAt],
         );
         const id = result.rows[0]?.approval_id;
         if (!id) throw new Error('approval was not created');
@@ -117,12 +113,8 @@ export function createPostgresApprovalStore(pool: Pool): ApprovalStore & Approva
       assertUuid(approvalId, 'approvalId');
       assertUuid(tenantId, 'tenantId');
       return authorisedRunner(pool, decider)(tenantId, 'approval_decide', async (client) => {
-        const result = await client.query<{ approval_id: string }>(
-          `UPDATE aegis.tool_approvals SET status = 'approved'
-            WHERE approval_id = $1 AND tenant_id = $2 AND status = 'pending' RETURNING approval_id`,
-          [approvalId, tenantId],
-        );
-        return (result.rowCount ?? 0) === 1;
+        const result = await client.query<{ ok: boolean }>('SELECT aegis_authority.approval_decide($1, $2) AS ok', [approvalId, 'approved']);
+        return result.rows[0]?.ok === true;
       });
     },
 
@@ -130,13 +122,10 @@ export function createPostgresApprovalStore(pool: Pool): ApprovalStore & Approva
       assertUuid(approvalId, 'approvalId');
       assertUuid(tenantId, 'tenantId');
       return authorisedRunner(pool, decider)(tenantId, 'approval_decide', async (client) => {
-        const result = await client.query<{ approval_id: string }>(
-          `UPDATE aegis.tool_approvals SET status = 'rejected'
-            WHERE approval_id = $1 AND tenant_id = $2 AND status = 'pending' RETURNING approval_id`,
-          [approvalId, tenantId],
-        );
-        return (result.rowCount ?? 0) === 1;
+        const result = await client.query<{ ok: boolean }>('SELECT aegis_authority.approval_decide($1, $2) AS ok', [approvalId, 'rejected']);
+        return result.rows[0]?.ok === true;
       });
     },
+
   };
 }

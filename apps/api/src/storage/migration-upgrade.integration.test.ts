@@ -174,6 +174,8 @@ const baselines = [
   ['029', '029_verified_authority_corrections.sql'],
   ['030', '030_verified_authority_gateway_events.sql'],
   ['031', '031_verified_authority_remediation.sql'],
+  ['032', '032_verified_authority_least_privilege.sql'],
+  ['033', '033_workflow_approval_rate_limit_authority.sql'],
 ] as const;
 
 describe.each(baselines)('explicit upgrade from migration %s to the head', (label, file) => {
@@ -207,7 +209,7 @@ describe.each(baselines)('explicit upgrade from migration %s to the head', (labe
       .toEqual([{ principal_ref: historicalRef }]);
     expect((await db.pool.query<{ latest: string }>(
       'SELECT version AS latest FROM aegis_migrations.versions ORDER BY version DESC LIMIT 1')).rows[0].latest)
-      .toBe('033_workflow_approval_rate_limit_authority.sql');
+      .toBe('034_workflow_authority_integrity.sql');
     await expectHeadPrivileges(db.pool);
 
     const app = createDatabasePool(appUrlFor(db.url), 2);
