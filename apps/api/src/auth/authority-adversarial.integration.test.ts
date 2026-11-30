@@ -952,35 +952,32 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     let takeover: unknown;
     let consumption: 'ok' | 'false' | 'refused';
     try {
+      // The takeover's eligibility is decided in its WHERE clause, so A's lease must have expired before the takeover starts.
+      await sleep(2500);
       const now = new Date();
       const second = tracked('takeover', storeB.claim(a.executionId, north.tenantId, ownerB, now, new Date(now.getTime() + 5 * 60 * 1000)));
-      await waitForBlocked(1);
-      await sleep(2500); // the takeover's eligibility check runs after the lock and needs A's lease to have expired
+      await waitForBlocked(1); // the takeover is eligible and queues on the execution row
       const first = classifyRace(approvals.consume({ approvalId, tenantId: north.tenantId, executionId: a.executionId, toolName: 'b16-life-tool',
         actionDigest: 'd'.repeat(64), identity: operator, leaseToken: a.token }));
-      await waitForBlocked(2);
-      await execLock.release();
+      await waitForBlocked(2); // the consumption queues behind the takeover
+      await execLock.release(); // the takeover was queued first, so it is served first
       [takeover, consumption] = await Promise.all([second, first]);
     } finally {
       await execLock.release().catch(() => undefined);
     }
     expect(takeover).not.toBeNull();
-    // Whichever of the two queued statements the lock served first, the stored state must match the outcome of the consumption.
-    const consumedRow = await approvalState(approvalId);
-    if (consumption === 'ok') {
-      expect(consumedRow).toMatchObject({ status: 'consumed', consumed: true });
-    } else {
-      expect(consumption).toBe('refused');
-      expect(consumedRow).toMatchObject({ status: 'approved', consumed: false });
-      const tokenB = storeB.leaseCapability(a.executionId, ownerB);
-      expect(typeof tokenB).toBe('string');
-      expect(await approvals.consume({ approvalId, tenantId: north.tenantId, executionId: a.executionId, toolName: 'b16-life-tool',
-        actionDigest: 'd'.repeat(64), identity: operator, leaseToken: tokenB! })).toBe(true); // positive control: the new holder's capability
-      expect(await approvalState(approvalId)).toMatchObject({ status: 'consumed', consumed: true });
-    }
+    // The consumption read A's capability after the takeover committed: its liveness check fails, and the approval stays approved.
+    // A refusal by the database (42501, P0001) or a false return is accepted; a consumption is not.
+    expect(consumption).not.toBe('ok');
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', consumed: false });
+    const tokenB = storeB.leaseCapability(a.executionId, ownerB);
+    expect(typeof tokenB).toBe('string');
+    expect(await approvals.consume({ approvalId, tenantId: north.tenantId, executionId: a.executionId, toolName: 'b16-life-tool',
+      actionDigest: 'd'.repeat(64), identity: operator, leaseToken: tokenB! })).toBe(true); // positive control: the new holder's capability
+    expect(await approvalState(approvalId)).toMatchObject({ status: 'consumed', consumed: true });
   }, 30_000);
 
-  it('a requeue and a claim queued on the same failed execution leave a consistent row, whichever the lock served first', async () => {
+  it('a claim that runs while a requeue is queued sees the failed state and takes no lease; after the requeue commits, a claim succeeds', async () => {
     const store = createDurableStore(authorisedRunner(app, operator));
     const { executionId } = await store.createExecution(north.tenantId, `b16-rq-${randomUUID()}`, 3, 'b16-requeue-race');
     const owner1 = `b16-rq-first-${randomUUID()}`;
@@ -990,30 +987,32 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     await store.transition({ executionId, tenantId: north.tenantId, owner: owner1, expectedVersion: started.version, state: 'failed',
       attempts: started.attempts, nextAttemptAt: null, lastErrorClass: 'permanent', keepLease: false, leaseExpiresAt: now1, now: now1 });
     expect(await executionRow(executionId)).toMatchObject({ state: 'failed', lease_owner: null });
-    const owner2 = `b16-rq-second-${randomUUID()}`;
     const lock = await holdLock('SELECT execution_id FROM aegis.workflow_executions WHERE execution_id = $1 FOR UPDATE', [executionId]);
     let requeueOutcome: unknown;
-    let claimResult: unknown;
+    let duringClaim: unknown;
     try {
       const requeue = tracked('requeue', store.requeue(executionId, north.tenantId, 'b16-requeue-operator', 'b16 requeue race', new Date()));
-      await waitForBlocked(1);
-      const claim = tracked('claim', store.claim(executionId, north.tenantId, owner2, new Date(), new Date(Date.now() + 5 * 60 * 1000)));
-      await waitForBlocked(2);
+      await waitForBlocked(1); // the requeue queues on the execution row
+      // A claim now sees the failed state in its snapshot, so it takes no lease and does not queue behind the requeue.
+      duringClaim = await tracked('claim-during-requeue', store.claim(executionId, north.tenantId, `b16-rq-during-${randomUUID()}`, new Date(),
+        new Date(Date.now() + 5 * 60 * 1000)));
+      // Independent check of the committed state while the requeue is still queued.
+      expect(await executionRow(executionId)).toMatchObject({ state: 'failed', lease_owner: null });
+      expect(await capabilityCountFor(executionId)).toBe(0);
       await lock.release();
-      [requeueOutcome, claimResult] = await Promise.all([requeue, claim]);
+      requeueOutcome = await requeue;
     } finally {
       await lock.release().catch(() => undefined);
     }
-    expect(requeueOutcome).toEqual({ outcome: 'requeued', version: expect.any(Number), attempts: 1 }); // in either lock order
-    const row = await executionRow(executionId);
-    expect(row).toMatchObject({ state: 'retry_wait', attempts: 1 }); // requeue committed; the attempt count did not move
-    if (claimResult === null) {
-      expect(row.lease_owner).toBeNull();
-      expect(await capabilityCountFor(executionId)).toBe(0);
-    } else {
-      expect(row.lease_owner).not.toBeNull();
-      expect(await capabilityCountFor(executionId)).toBe(1);
-    }
+    expect(duringClaim).toBeNull();
+    expect(requeueOutcome).toEqual({ outcome: 'requeued', version: expect.any(Number), attempts: 1 });
+    expect(await executionRow(executionId)).toMatchObject({ state: 'retry_wait', attempts: 1, lease_owner: null });
+    // Positive control: after the requeue commits, a claim is granted and holds the capability.
+    const owner2 = `b16-rq-after-${randomUUID()}`;
+    expect(await store.claim(executionId, north.tenantId, owner2, new Date(), new Date(Date.now() + 5 * 60 * 1000))).not.toBeNull();
+    expect(await executionRow(executionId)).toMatchObject({ state: 'retry_wait', attempts: 1 });
+    expect(await executionRow(executionId).then((row) => row.lease_owner !== null)).toBe(true);
+    expect(await capabilityCountFor(executionId)).toBe(1);
   }, 30_000);
 
   it('checkpoint omission: every committed state change writes exactly one checkpoint at its version, and refused changes write none', async () => {
