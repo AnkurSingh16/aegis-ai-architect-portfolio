@@ -881,6 +881,58 @@ async function runtimeRows<T extends Record<string, unknown>>(sql: string): Prom
   return rawTxn(app, async (client) => (await client.query<T>(sql)).rows);
 }
 
+describe('B1.6 agent event privileges (migration 037) and definer name resolution (runtime login)', () => {
+  /** One statement in its own transaction, because an error aborts the rest of a transaction. */
+  const denied = (sql: string) => rawTxn(app, async (client) => observe(client, sql));
+
+  it('the API login cannot call nextval on, read, or insert into the agent event tables (migration 037)', async () => {
+    expect((await denied("SELECT nextval('aegis.agent_execution_events_event_id_seq')")).outcome).toBe('denied_permission');
+    expect((await denied("SELECT nextval('aegis.agent_message_events_event_id_seq')")).outcome).toBe('denied_permission');
+    expect((await denied("SELECT nextval('aegis.agent_outbox_actions_action_id_seq')")).outcome).toBe('denied_permission');
+    expect((await denied('SELECT 1 FROM aegis.agent_execution_events LIMIT 1')).outcome).toBe('denied_permission');
+    expect((await denied('INSERT INTO aegis.agent_message_events DEFAULT VALUES')).outcome).toBe('denied_permission');
+    expect((await denied('INSERT INTO aegis.agent_outbox_actions DEFAULT VALUES')).outcome).toBe('denied_permission');
+  });
+
+  it('positive control: the orchestrator login keeps its identity sequence after migration 037', async () => {
+    const orchestrator = createDatabasePool(roleUrl('orchestrator'), 1);
+    try {
+      const outcome = await rawTxn(orchestrator, (client) => observe(client, "SELECT nextval('aegis.agent_execution_events_event_id_seq')"));
+      expect(outcome.outcome).toBe('allowed');
+    } finally {
+      await orchestrator.end();
+    }
+  });
+
+  it('a temporary function named like a catalogue function cannot redirect a definer: the case audit timestamp is the database clock', async () => {
+    const caseId = await withBoundTransaction(app, operator, north.tenantId, 'case_write', async (client) =>
+      (await client.query<{ id: string }>(`INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, 'SYNTHETIC-GUIDANCE-003') RETURNING id`,
+        [north.tenantId])).rows[0]!.id);
+    const client = await app.connect();
+    let shadow: { outcome: Outcome; rows: number; value?: unknown } | undefined;
+    let updated: { outcome: Outcome; rows: number; value?: unknown } | undefined;
+    try {
+      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'case_write'));
+      shadow = await observe(client, "CREATE FUNCTION pg_temp.clock_timestamp() RETURNS timestamptz LANGUAGE sql AS $$ SELECT '2000-01-01T00:00:00Z'::timestamptz $$");
+      if (shadow.outcome !== 'denied_permission') {
+        updated = await observe(client, "UPDATE aegis.support_cases SET status = 'in_progress' WHERE id = $1 RETURNING updated_at", [caseId]);
+      }
+    } finally {
+      await client.query('ROLLBACK').catch(() => undefined);
+      client.release();
+    }
+    if (updated === undefined) {
+      // The runtime login cannot create temporary functions at all, so no shadow was possible.
+      expect(shadow?.outcome).toBe('denied_permission');
+      return;
+    }
+    expect(updated.outcome).toBe('allowed'); // positive control: the case was visible and updated
+    const stamp = new Date((updated.value as { updated_at: Date }).updated_at).getTime();
+    expect(Math.abs(Date.now() - stamp)).toBeLessThan(5 * 60 * 1000);
+  }, 20_000);
+});
+
 describe('B1.6 effective privilege matrix (runtime login, catalogue and privilege functions)', () => {
   it('no table in the application or authority schemas grants the runtime login TRUNCATE, REFERENCES or TRIGGER', async () => {
     const rows = await runtimeRows<{ name: string; priv: string }>(`
@@ -907,14 +959,8 @@ describe('B1.6 effective privilege matrix (runtime login, catalogue and privileg
       SELECT c.relname AS name, p.priv FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         CROSS JOIN (VALUES ('USAGE'), ('UPDATE')) AS p(priv)
        WHERE n.nspname IN ('aegis', 'aegis_authority') AND c.relkind = 'S' AND has_sequence_privilege(current_user, c.oid, p.priv)`);
-    // OPEN finding (B1.6 residual): the runtime login holds USAGE on three agent event-id sequences, which identity defaults on those
-    // tables need for legitimate inserts. Revoking it is a functional change, so it is recorded as an exact allowlist, not a pass.
-    // Any other sequence privilege fails this probe.
-    expect(sequences.map((row) => `${row.name}:${row.priv}`).sort()).toEqual([
-      'agent_execution_events_event_id_seq:USAGE',
-      'agent_message_events_event_id_seq:USAGE',
-      'agent_outbox_actions_action_id_seq:USAGE',
-    ]);
+    // Migration 037 revoked the runtime login's USAGE on the three agent event sequences (see the dedicated probes below).
+    expect(sequences).toEqual([]);
   });
 
   it('the workflow tables deny the runtime login UPDATE on identity and recovery-provenance columns (column grants, not only the guard)', async () => {
@@ -953,9 +999,11 @@ describe('B1.6 effective privilege matrix (runtime login, catalogue and privileg
       SELECT n.nspname || '.' || p.proname AS fn, array_to_string(p.proconfig, ',') AS config
         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
        WHERE p.prosecdef AND n.nspname IN ('aegis', 'aegis_authority')`);
-    // OPEN findings (B1.6 residual): six application-schema definers do not pin search_path to 'pg_catalog, pg_temp'. They are recorded
-    // as an exact allowlist with their current pins; changing any pin, or adding another exception, fails this probe. Remediation is a
-    // separate additive migration that must first be checked against each function body's unqualified references.
+    // Six application-schema definers keep the pins they were created with, by decision. Each body refers to user objects only by
+    // schema-qualified name; every other name resolves in pg_catalog, which is searched first. The pin "pg_catalog, aegis" is the standard
+    // checked at startup by orchestration/messaging/cancellation-authority.ts, and no runtime login can create objects in the aegis schema.
+    // record_case_change pins pg_catalog only and references nothing else. The shadow probe below checks a temporary function does not
+    // redirect a definer. This is an exact allowlist of known pins, not a pass: a changed pin or a new exception fails this probe.
     const known: Record<string, string> = {
       'aegis.count_consumed_envelope': 'search_path=pg_catalog, aegis',
       'aegis.orchestrator_intake': 'search_path=pg_catalog, aegis',

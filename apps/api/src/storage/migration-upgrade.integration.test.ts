@@ -233,7 +233,7 @@ describe.each(baselines)('explicit upgrade from migration %s to the head', (labe
       .toEqual([{ principal_ref: historicalRef }]);
     expect((await db.pool.query<{ latest: string }>(
       'SELECT version AS latest FROM aegis_migrations.versions ORDER BY version DESC LIMIT 1')).rows[0].latest)
-      .toBe('036_workflow_approval_wait_from_claim.sql');
+      .toBe('037_api_login_agent_event_privileges.sql');
     await expectHeadPrivileges(db.pool);
     await expectWorkflowHeadPrivileges(db.pool);
 
