@@ -67,7 +67,8 @@ async function validToken(client: PoolClient, identity: VerifiedIdentity, tenant
 }
 
 const probeTable = 'aegis.workflow_executions';
-const readProbe = `SELECT count(*)::int AS n FROM ${probeTable} WHERE tenant_id = $1`;
+// Row-returning probe: the row count is what row-level security made visible. An aggregate would always return one row and hide invisibility.
+const readProbe = `SELECT execution_id FROM ${probeTable} WHERE tenant_id = $1`;
 
 let operator: VerifiedIdentity;
 let outsider: VerifiedIdentity;
@@ -88,18 +89,14 @@ afterAll(async () => {
 
 describe('B1.6 positive controls (production paths)', () => {
   it('a correct bound assertion reads the tenant rows through the production runtime path', async () => {
-    const n = await withBoundTransaction(app, operator, north.tenantId, 'workflow_read', async (client) => {
-      const r = await client.query<{ n: number }>(readProbe, [north.tenantId]);
-      return r.rows[0]!.n;
-    });
+    const n = await withBoundTransaction(app, operator, north.tenantId, 'workflow_read', async (client) =>
+      (await client.query(readProbe, [north.tenantId])).rowCount ?? 0);
     expect(n).toBeGreaterThanOrEqual(1);
   });
 
   it('the same reader sees zero rows of a different tenant (cross-tenant control)', async () => {
-    const n = await withBoundTransaction(app, operator, south.tenantId, 'workflow_read', async (client) => {
-      const r = await client.query<{ n: number }>(readProbe, [north.tenantId]);
-      return r.rows[0]!.n;
-    });
+    const n = await withBoundTransaction(app, operator, south.tenantId, 'workflow_read', async (client) =>
+      (await client.query(readProbe, [north.tenantId])).rowCount ?? 0);
     expect(n).toBe(0);
   });
 });
@@ -149,14 +146,21 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
     expect(outcome.outcome).not.toBe('allowed');
   });
 
-  it('expired assertion: not allowed (database wall clock)', async () => {
+  it('expired assertion: valid when issued, refused after the database wall clock passes its expiry', async () => {
+    // The signer refuses to construct an already-expired token, so the token is issued valid for two seconds and allowed to expire on the
+    // database clock inside the same transaction. The database, not the application, must refuse it.
     const outcome = await rawTxn(app, async (client) => {
-      const token = await assertionForTest(client, { identity: { ...operator, expiresAt: 1 }, tenantId: north.tenantId,
+      const now = Number((await client.query<{ n: string }>('SELECT floor(extract(epoch FROM clock_timestamp()))::bigint::text AS n')).rows[0]!.n);
+      const token = await assertionForTest(client, { identity: { ...operator, expiresAt: now + 2 }, tenantId: north.tenantId,
         purpose: 'workflow_read', signer: applicationSigner() });
       await presentAssertion(client, token);
-      return observe(client, readProbe, [north.tenantId]);
+      const fresh = await observe(client, readProbe, [north.tenantId]);
+      await client.query('SELECT pg_sleep(3)');
+      const stale = await observe(client, readProbe, [north.tenantId]);
+      return { fresh: fresh.outcome, stale: stale.outcome };
     });
-    expect(outcome.outcome).not.toBe('allowed');
+    expect(outcome.fresh).toBe('allowed');
+    expect(outcome.stale).not.toBe('allowed');
   });
 
   it('incorrect tenant: an assertion for the south tenant cannot read north rows', async () => {
@@ -236,14 +240,13 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
 
   it('membership revocation between transactions: the next bound read is refused', async () => {
     const revocable = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-revocable');
-    const before = await withBoundTransaction(app, revocable, north.tenantId, 'workflow_read', async (client) => {
-      return (await client.query<{ n: number }>(readProbe, [north.tenantId])).rows[0]!.n;
-    });
+    const before = await withBoundTransaction(app, revocable, north.tenantId, 'workflow_read', async (client) =>
+      (await client.query(readProbe, [north.tenantId])).rowCount ?? 0);
     expect(before).toBeGreaterThanOrEqual(1);
     await revokeWorkflowMember(admin, revocable, north.tenantId);
-    const after = await withBoundTransaction(app, revocable, north.tenantId, 'workflow_read', async (client) => {
-      return (await client.query<{ n: number }>(readProbe, [north.tenantId])).rows[0]!.n;
-    }).catch(() => -1);
+    // After revocation the bound grant is empty, so the read is either refused by the database or sees no rows.
+    const after = await withBoundTransaction(app, revocable, north.tenantId, 'workflow_read', async (client) =>
+      (await client.query(readProbe, [north.tenantId])).rowCount ?? 0).catch(() => -1);
     expect(after).toBeLessThanOrEqual(0);
   });
 
@@ -341,8 +344,8 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
   it('forged checkpoint insert is refused by privilege (absent INSERT grant)', async () => {
     const outcome = await rawTxn(app, async (client) => {
       await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
-      return observe(client, `INSERT INTO aegis.workflow_checkpoints (execution_id, tenant_id, step, payload)
-        VALUES ($1, $2, 'forged', '{}'::jsonb)`, [executionId, north.tenantId]);
+      return observe(client, `INSERT INTO aegis.workflow_checkpoints (execution_id, tenant_id, seq, state, attempts)
+        VALUES ($1, $2, 999, 'running', 1)`, [executionId, north.tenantId]);
     });
     expect(outcome.outcome).toBe('denied_permission');
   });
@@ -350,8 +353,8 @@ describe('B1.6 capability and workflow invariant probes (runtime login, separate
   it('forged approval insert and approval-granted update are refused', async () => {
     const insert = await rawTxn(app, async (client) => {
       await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_start'));
-      return observe(client, `INSERT INTO aegis.tool_approvals (approval_id, tenant_id, execution_id, tool_name, status)
-        VALUES (gen_random_uuid(), $1, $2, 'forged', 'approved')`, [north.tenantId, executionId]);
+      return observe(client, `INSERT INTO aegis.tool_approvals (tenant_id, tool_name, action_digest, status, requested_by, approved_by, expires_at)
+        VALUES ($1, 'forged', repeat('a', 64), 'approved', 'forged-requester', 'forged-approver', now() + interval '1 minute')`, [north.tenantId]);
     });
     expect(insert.outcome).toBe('denied_permission');
     const update = await rawTxn(app, async (client) => {
