@@ -10,11 +10,13 @@ This document records only what has been run in CI on an exact head. Items marke
 | --- | --- |
 | Qualified B1.5 implementation | `cadec797d98d1d70af4e5ef5363aa262c9ee11b7` (run 46359804680, job 141652170755, success) |
 | B1.5 documentation | `f603208ed273641d149340836765419a1df5ddfa` (run 46360436880, success) |
-| Latest exact-head B1.6 implementation evidence | `f80c9172f24641cba1ba0b1e6aa8ca165ad579cc` (run 46480901428, success) |
-| PostgreSQL step at `f80c917` | 619 passed, 11 skipped (the original environment-gated skips), 0 failed (raw log, PostgreSQL `Tests` line) |
-| Adversarial file at `f80c917` | `apps/api/src/auth/authority-adversarial.integration.test.ts`: 78 tests, all passing |
-| API unit and web at `f80c917` | API 122 files and 1,187 tests passed; web 6 files and 75 tests passed |
-| Final review scope | read-only `aegis-security-reviewer` on the whole B1.6 diff at `049569d` (see the review section). Changes after `049569d` are test-only and are verified by CI at `f80c917`; they are not yet re-reviewed |
+| Latest exact-head B1.6 implementation evidence | `9bcc7876d9986bb2d5a6f6006780c36fa615b609` (run 46554382857, success) |
+| PostgreSQL step at `9bcc787` | 623 passed, 11 skipped (the original environment-gated skips), 0 failed (raw log, PostgreSQL `Tests` line) |
+| Adversarial file at `9bcc787` | `apps/api/src/auth/authority-adversarial.integration.test.ts`: 82 tests, all passing |
+| API unit and web at `9bcc787` | API 122 files and 1,187 tests passed; web 6 files and 75 tests passed |
+| Gates at `9bcc787` | `npm run build` ran; `git diff --check` ran; `terraform validate` reported "Success! The configuration is valid."; the coverage step is part of the passing job |
+| Documentation head | `fe3311e` (run 46481941801, success) on top of `f80c917`; implementation evidence is `9bcc787` |
+| Final review scope | read-only `aegis-security-reviewer` runs: (a) the whole diff `cadec797..049569d` (completed; see the review section); (b) the changes `049569d..9bcc787`, which are test-only (see the review section for the reviewer's actual scope). A re-review of any later code change is required before it is final |
 | Build, whitespace, Terraform at `049569d` | `npm run build` ran; `git diff --check` passed; `terraform validate` reported "Success! The configuration is valid."; the coverage step is part of the passing job |
 | Documentation head | `df464ff` (run 46470912195, success) |
 
@@ -46,7 +48,11 @@ Exact-head runs at B1.6 (none of the failed ones is evidence):
 | `003731c` | 46477354688 | failure | exact expectations for the invariant probes: three assumed a privilege denial that the runtime login does not get; corrected in `049569d`. Not evidence |
 | `049569d` | 46478359881 | success | exact guard messages (lease check, attempt-count guard); cross-tenant write matches no row, shown by reads as north and south |
 | `36db4f4` | 46479725445 | failure | included the migration-readiness definer in the executable list; the requeue expectation assumed the terminal guard. Not evidence |
-| `f80c917` | 46480901428 | success | the readiness definer is asserted; the cancelled-row requeue is asserted as a zero-row policy filter on an existing row. Current exact head with passing CI |
+| `f80c917` | 46480901428 | success | the readiness definer is asserted; the cancelled-row requeue is asserted as a zero-row policy filter on an existing row |
+| `fe3311e` | 46481941801 | success | documentation only, on `f80c917` |
+| `c048129` | 46552956789 | failure | exact credential refusals and direct verifier and grant probes; one lease-clearing expectation assumed a guard refusal for a non-starter. Not evidence |
+| `c214ba4` | 46553712705 | failure | non-starter clear corrected to zero rows under the update policy; the expired clear was rolled back by the helper, so the stored check failed. Not evidence |
+| `9bcc787` | 46554382857 | success | the expired clear commits in its own transaction before the stored-state check. Current exact implementation head with passing CI |
 
 Superseded and not evidence: `1518ead`, `a655d42`, `c1c51ef`, `937ed43`, and every failed head above.
 
@@ -76,8 +82,8 @@ Columns: owner and search_path are from the head catalogue. "Runtime EXEC" is th
 | `aegis_authority.approval_consume(uuid,uuid,text,text,text)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | security/tool-approval-store.ts | covered: approval path, barrier races |
 | `aegis_authority.approval_decide(uuid,text)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | security/tool-approval-store.ts; auth/authority-session.ts | covered: requester rule through production path; decision by a different identity |
 | `aegis_authority.approval_lease_live(uuid,uuid,text,text)` | aegis_authority_owner | pg_catalog, pg_temp | no (internal helper; startup check asserts it) | called from the approval definers | covered indirectly: lease capability lifecycle |
-| `aegis_authority.bound_grant(text)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** (aegis_app, aegis_gateway) | auth/authority-session.ts; investigation/gateway.ts; every policy | covered indirectly: assertion attacks. **OPEN**: no direct-call probe (what a runtime caller gets from it without an assertion) |
-| `aegis_authority.verify_assertion(text)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | SQL only (bound grant); not called directly by source | covered indirectly: assertion attacks. **OPEN**: no direct-call probe with a forged or malformed token |
+| `aegis_authority.bound_grant(text)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** (aegis_app, aegis_gateway) | auth/authority-session.ts; investigation/gateway.ts; every policy | direct-call probe at `9bcc787`: no assertion gives no grant; a valid assertion gives only its own purpose; a grant for another purpose is empty; an unknown purpose is refused with `authority assertion refused`; EXECUTE for `aegis_app` and `aegis_gateway` only (catalogue) |
+| `aegis_authority.verify_assertion(text)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | SQL only (bound grant); not called directly by source | direct-call probe at `9bcc787`: a valid assertion returns exactly its own tenant and purpose; garbage is refused with `authority assertion refused`; EXECUTE for `aegis_app` only (catalogue) |
 | `aegis_authority.workflow_create_execution(text,integer,text)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | storage/database.ts; workflow/durable-store.ts | covered: store creation and recovery identity |
 | `aegis_authority.workflow_claim(uuid,text,integer)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | storage/database.ts; workflow/durable-store.ts | covered: lease lifecycle, takeover and requeue races |
 | `aegis_authority.workflow_recoverable(uuid)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | storage/database.ts; workflow/durable-store.ts | covered: recovery identity and bounded recovery |
@@ -108,7 +114,7 @@ The guard in migration 036 (`aegis.workflow_execution_guard`, lines 36 to 206) w
 - `cancel_requested`: false to true once (036:145-146); the requester is derived from the starter grant (036:157-166).
 - `approval_granted`: refused without a state change (036:115); with one it needs an approved approval of this execution (036:127-133).
 - `next_attempt_at` and `last_error_class`: refused without a state change (036:107-112).
-- `lease_owner` and `lease_expires_at`: a new claim needs the capability issued in the same transaction (036:174-183); a held lease changes only for its holder with the current token (036:185-198). **Residual, no authority gain:** clearing `lease_owner` or changing `lease_expires_at` while the holder has expired falls through all three branches, so the starter can do it without the capability. It gives no authority: `approval_lease_live` requires a live lease and a matching token, and a new claim needs a capability issued in that transaction. It is recorded as a pre-existing nit (migrations 033 and 036), not as a B1.6 defect. A runtime probe for it is OPEN.
+- `lease_owner` and `lease_expires_at`: a new claim needs the capability issued in the same transaction (036:174-183); a held lease changes only for its holder with the current token (036:185-198). **Residual, no authority gain:** clearing `lease_owner` or changing `lease_expires_at` while the holder has expired falls through all three branches, so the starter can do it without the capability. **Decision and evidence (probe at `9bcc787`, test "starter lease clearing").** A live lease cannot be cleared without the holder capability (the guard refuses with `workflow lease holder is not asserted`). A non-starter's clear matches zero rows, because the update policy `wf_update_starter` (migration 033) filters it before the guard. After the lease expires, the starter's clear is accepted and commits, and the stored row shows no holder. The old capability then gets `workflow attempt requires a valid lease` on a running transition, and a new claim by another owner succeeds. Decision: **safe, not remediated.** The clear does not revive authority: an expired lease is already without authority, and the only way to take the execution is a claim whose capability is issued in that transaction. No migration or code change is made for it.
 
 The guard refuses every direct case of these columns except the lease-clearing residual above.
 
@@ -131,7 +137,13 @@ Each of the six exceptions is a `SECURITY DEFINER` function that keeps the pin i
 
 ## Passed at `049569d` (runtime logins, separate sessions, stored-state checks)
 
-- **Assertion attacks**: no assertion, forged MAC, unknown key id, wrong audience, expired assertion, wrong tenant, wrong issuer, wrong purpose, transaction replay, connection replay, session-pool cleanup, membership revocation, gateway login with an application assertion. Denials are exact outcomes, with a same-tenant genuine read as the positive control where the test has one. **OPEN (not tightened in this pass)**: the credential-matrix tests at the lines that accept `zero_rows`, `denied_permission` or `refused_guard` together still accept three classes; see the OPEN list.
+- **Assertion attacks**: no assertion, forged MAC, unknown key id, wrong audience, expired assertion, wrong tenant, wrong issuer, wrong purpose, transaction replay, connection replay, session-pool cleanup, membership revocation, gateway login with an application assertion. Denials are exact outcomes, with a same-tenant genuine read as the positive control where the test has one. At `9bcc787` each attack asserts its own exact result, with a same-shape genuine positive control (`genuineNorthReadCount`, or the valid path of the same statement):
+  - forged MAC, unknown key id, incorrect audience, expiry after the database clock passes, transaction replay, connection replay: SQLSTATE 42501 and the verifier's message `authority assertion refused` (`verify_assertion` raises it for each of these, migration 033). Connection replay is not isolated from transaction replay, because the two transactions also differ: the test states this.
+  - incorrect tenant, incorrect issuer, membership revocation: no grant is returned, so the row policy matches zero rows, with no error.
+  - wrong purpose (a case-read assertion calling `workflow_create_execution`): SQLSTATE 42501 and `authority assertion refused` from the definer (migration 034); no execution is created.
+  - gateway login with an application assertion: SQLSTATE 42501 and `permission denied for table workflow_executions`, because the gateway role has no table privilege on the workflow tables.
+  - no assertion with the raw tenant setting only: zero rows.
+  - session-pool cleanup: a boolean check that the assertion is cleared.
 - **Approval path through the production store**: a real execution is created and claimed; the capability is obtained through the store accessor; a real pending approval is created. Self-approval, consumption before a decision, forged, foreign and cross-execution capabilities, and a foreign tenant are refused. The valid path consumes exactly once.
 - **Lease capability lifecycle**: wall-clock expiry; takeover by another owner; same-label takeover; release; rollback; restart (the table stores only `token_digest`); membership revocation; cross-tenant capability; wrong owner label and empty token.
 - **Attempt-transition and workflow invariants**: entering running without a lease; attempts change only when an attempt starts; retry schedule and error class change only with a transition; illegal and terminal transitions; forged approval reference; the awaiting-approval table check; cancellation immutability; cancelled execution not recoverable; bounded recovery at the cap of ten. The invariant probes now assert the exact guard message for each write (see the column section).
@@ -142,6 +154,25 @@ Each of the six exceptions is a `SECURITY DEFINER` function that keeps the pin i
 - **Cross-tenant write**: the north execution is hidden from the south tenant (`zero_rows`), while the north operator reads it (1 row) and the south operator reads nothing (0 rows). The probe therefore separates tenant isolation from a missing row.
 - **Effective privilege catalogue** (runtime login): no TRUNCATE, REFERENCES or TRIGGER on application and authority tables; no INSERT, UPDATE or DELETE on authority tables; no CREATE on the application, authority or public schemas; forced RLS on every table with `tenant_id`; no default ACL grants to runtime roles; no direct EXECUTE on application definers; no trigger disabling; the exact ten-definer executable list; the sequence privileges above.
 
+## Runtime role attributes (CI catalogue, run 46480901428 at `f80c917`; the same catalogue is printed by every CI PostgreSQL run)
+
+| Role | Login | Superuser | BYPASSRLS | Notes |
+| --- | --- | --- | --- | --- |
+| `aegis_app` | yes | no | no | runtime role of the API; no inheritance; no role or database creation |
+| `aegis_authority_owner` | no | no | no | owner of every `aegis_authority` definer; not a login role |
+| `aegis_ci_admin` | yes | **yes** | **yes** | the CI migration and administrator role. It owns the six `aegis` definers (`count_consumed_envelope`, the orchestrator definers, `record_case_change`), so those definers run with its privileges, including RLS bypass |
+| `aegis_gateway`, `aegis_ingest`, `aegis_operator`, `aegis_orchestrator`, `aegis_retrieval`, `aegis_reviewer`, `aegis_triage` | yes | no | no | workload logins; their effective privileges are F4 and F7 scope |
+| `aegis_fixture` | no | no | no | fixture role; F2 scope |
+
+What this establishes: in CI, the runtime login `aegis_app` has no superuser or RLS-bypass attribute, and the authority definers run as a non-bypass owner. What it does not establish: the attributes of any deployed role. The CI administrator role has `BYPASSRLS` and owns the `aegis` definers, so any `aegis` definer that a runtime path can reach would run with RLS bypass. The runtime login cannot execute those definers (the catalogue probe), and `record_case_change` runs only as a trigger. Whether the deployed migration owner has `BYPASSRLS` is **not verified** by this record.
+
+## Coverage of the definers outside the B1.6 probes
+
+- `aegis.record_case_change` (audit trigger, migration 028): the B1.6 probe at the case-audit timestamp test confirms the database clock is used and the search_path pin is `pg_catalog`. Its audit behaviour is covered by the B1.4 qualification (`docs/F3-B1-4-ENFORCEMENT.md`, qualified implementation `04d72bb`, CI run `46339295649`). Not re-probed in B1.6.
+- Gateway triggers (`gateway_execution_created`, `gateway_cancel_event`, `gateway_cancel_guard`, migrations 030 and 031): the gateway event and cancellation guard behaviour is covered by the B1.4 qualification (CI run `46339295649`, section 4 of `docs/F3-B1-4-ENFORCEMENT.md`). Not re-probed in B1.6.
+- Rate-limit definer `take_rate_token` (migration 033): covered by the B1.5 qualification (CI run `46359804680`, section 4: exact capacity under concurrency, unregistered bucket refused, no verified identity fails closed). Not re-probed in B1.6.
+- Embedding definer `store_chunk_embedding` (migration 031): covered by the B1.4 qualification (CI run `46339295649`). Not re-probed in B1.6.
+
 ## Caveats
 
 - The temporary-function probe is runtime observation, not proof of a pin.
@@ -151,12 +182,12 @@ Each of the six exceptions is a `SECURITY DEFINER` function that keeps the pin i
 
 ## OPEN (not passed)
 
-1. **Indirect access through every reachable definer**: the walk above covers the 25 definers and the ten runtime-executable functions, and probes the approval, lease, checkpoint, attempt and recovery paths at runtime. Not yet probed: direct calls to `bound_grant` and `verify_assertion` by `aegis_app` with no or a forged assertion; the rate-limit, embedding and gateway definers are covered only by earlier phases; `record_case_change` is not re-probed; the owner's `BYPASSRLS` status in deployment is not verified.
-2. **Loose probes not yet tightened**: the credential-matrix tests (assertion attacks, lines that accept `zero_rows`, `denied_permission` or `refused_guard` together) still accept three classes. Each needs its own exact SQLSTATE and message, which requires one CI run per attack. Those probes stay open until replaced. The invariant and cross-tenant probes have been tightened.
-3. **Column guards**: for the workflow columns `aegis_app` can update directly (see the column section), the record names the guard for each state, attempt and lease change. Not every column has a runtime probe: `next_attempt_at`, `last_error_class` and `cancel_requested` have no direct-write probe with an exact message.
-4. **Review**: completed for the diff `cadec797..049569d` (see the review section). Its findings are addressed or recorded there. Not yet re-reviewed: the test-only changes at `36db4f4` and `f80c917`. A re-review of `f80c917` is OPEN.
-5. **Documents**: `docs/F3-AUTHORITY-INVENTORY.md`, `docs/F3-B1-5-ENFORCEMENT.md`, `docs/ENGINEERING-CONTINUATION.md` and the PR #84 description cite the head verified above.
-6. **Gates**: the CI job at `049569d` passed lint, typecheck, unit, web, PostgreSQL, build, whitespace, Terraform and coverage. Coverage percentages are in the raw log, not restated here.
+1. **Definer reachability, indirect effects**: the walk covers all 25 head definers, the eleven runtime-executable ones are asserted exactly, and the verifier and grant function have direct-call probes at `9bcc787`. Not probed at runtime: the rate-limit, embedding and gateway definers and `record_case_change` (covered by the earlier phases, listed above); indirect writes made by triggers on behalf of the runtime login are covered only by the attempt and checkpoint probes, not by a complete trigger walk.
+2. **Deployed role attributes**: `BYPASSRLS` and superuser status are established only for the CI roles (see the role table). A deployed environment's roles are not observed. This is not closed by CI.
+3. **Column guards without a direct probe**: `next_attempt_at`, `last_error_class` and `cancel_requested` have no direct-write probe with an exact message. The guard lines are cited in the column section; a probe is not yet written.
+4. **Review**: the whole-diff review completed for `cadec797..049569d`. The change review for `049569d..9bcc787` is in the review section. Any later code change needs its own re-review before it is final.
+5. **Documents**: updated for `9bcc787` in this pass. A later documentation-only commit does not change the implementation evidence.
+6. **Gates**: the CI job at `9bcc787` passed lint, typecheck, unit, web, PostgreSQL, build, whitespace, Terraform and coverage. Individual local gates were not re-run; PostgreSQL is unavailable locally.
 
 ## Final review of `cadec797..049569d` (read-only, `aegis-security-reviewer`)
 
