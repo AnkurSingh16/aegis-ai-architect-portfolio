@@ -10,13 +10,13 @@ This document records only what has been run in CI on an exact head. Items marke
 | --- | --- |
 | Qualified B1.5 implementation | `cadec797d98d1d70af4e5ef5363aa262c9ee11b7` (run 46359804680, job 141652170755, success) |
 | B1.5 documentation | `f603208ed273641d149340836765419a1df5ddfa` (run 46360436880, success) |
-| Latest exact-head B1.6 implementation evidence | `9bcc7876d9986bb2d5a6f6006780c36fa615b609` (run 46554382857, success) |
-| PostgreSQL step at `9bcc787` | 623 passed, 11 skipped (the original environment-gated skips), 0 failed (raw log, PostgreSQL `Tests` line) |
-| Adversarial file at `9bcc787` | `apps/api/src/auth/authority-adversarial.integration.test.ts`: 82 tests, all passing |
-| API unit and web at `9bcc787` | API 122 files and 1,187 tests passed; web 6 files and 75 tests passed |
-| Gates at `9bcc787` | `npm run build` ran; `git diff --check` ran; `terraform validate` reported "Success! The configuration is valid."; the coverage step is part of the passing job |
+| Latest exact-head B1.6 implementation evidence | `58b4ca5f5dd62e08872f86cf532b034dddf67560` (run 46555367620, success) |
+| PostgreSQL step at `58b4ca5` | 623 passed, 11 skipped (the original environment-gated skips), 0 failed (raw log, PostgreSQL `Tests` line) |
+| Adversarial file at `58b4ca5` | `apps/api/src/auth/authority-adversarial.integration.test.ts`: 82 tests, all passing |
+| API unit and web at `58b4ca5` | API 122 files and 1,187 tests passed; web 6 files and 75 tests passed |
+| Gates at `58b4ca5` | `npm run build` ran; `git diff --check` ran; `terraform validate` reported "Success! The configuration is valid."; the coverage step is part of the passing job |
 | Documentation head | `fe3311e` (run 46481941801, success) on top of `f80c917`; implementation evidence is `9bcc787` |
-| Final review scope | read-only `aegis-security-reviewer` runs: (a) the whole diff `cadec797..049569d` (completed; see the review section); (b) the changes `049569d..9bcc787`, which are test-only (see the review section for the reviewer's actual scope). A re-review of any later code change is required before it is final |
+| Final review scope | read-only `aegis-security-reviewer` runs: (a) the whole diff `cadec797..049569d` (completed); (b) the test-only changes `049569d..9bcc787` (completed, see the review section); (c) the fixes at `58b4ca5` are test-only and are NOT yet re-reviewed. The final review is therefore not complete |
 | Build, whitespace, Terraform at `049569d` | `npm run build` ran; `git diff --check` passed; `terraform validate` reported "Success! The configuration is valid."; the coverage step is part of the passing job |
 | Documentation head | `df464ff` (run 46470912195, success) |
 
@@ -52,7 +52,8 @@ Exact-head runs at B1.6 (none of the failed ones is evidence):
 | `fe3311e` | 46481941801 | success | documentation only, on `f80c917` |
 | `c048129` | 46552956789 | failure | exact credential refusals and direct verifier and grant probes; one lease-clearing expectation assumed a guard refusal for a non-starter. Not evidence |
 | `c214ba4` | 46553712705 | failure | non-starter clear corrected to zero rows under the update policy; the expired clear was rolled back by the helper, so the stored check failed. Not evidence |
-| `9bcc787` | 46554382857 | success | the expired clear commits in its own transaction before the stored-state check. Current exact implementation head with passing CI |
+| `9bcc787` | 46554382857 | success | the expired clear commits in its own transaction before the stored-state check |
+| `58b4ca5` | 46555367620 | success | review fixes: a south member for the incorrect-tenant probe; the connection-replay title states what is isolated; lease window 8 s with a 9 s wait. Current exact implementation head with passing CI |
 
 Superseded and not evidence: `1518ead`, `a655d42`, `c1c51ef`, `937ed43`, and every failed head above.
 
@@ -189,7 +190,19 @@ What this establishes: in CI, the runtime login `aegis_app` has no superuser or 
 5. **Documents**: updated for `9bcc787` in this pass. A later documentation-only commit does not change the implementation evidence.
 6. **Gates**: the CI job at `9bcc787` passed lint, typecheck, unit, web, PostgreSQL, build, whitespace, Terraform and coverage. Individual local gates were not re-run; PostgreSQL is unavailable locally.
 
-## Final review of `cadec797..049569d` (read-only, `aegis-security-reviewer`)
+## Second review: `049569d..9bcc787` (read-only, `aegis-security-reviewer`, changes are test code only)
+
+- Scope read by the reviewer: the full test-file diff; the helpers `observe`, `rawTxn`, `presentAssertion`, `validToken`, `rawAttempt` and `executionRow`; `verify_assertion` and `bound_grant` as of migration 033; `workflow_create_execution` (034); the `wf_update_*` policies (033); and the guard in 036 lines 36 to 206. Not read by the reviewer: migrations 028, 030 and 031 line by line, the `grant_t` field names, `assertionForTest`, the claim and `leaseCapability` code, and `revokeWorkflowMember`. The reviewer ran nothing.
+- Findings and dispositions:
+  1. **Connection replay (important).** The first connection was released before the second ran, so the backend was not isolated, and the transaction id also differed. Disposition: fixed at `58b4ca5`. The title now states that the transaction binding refuses it and that the backend (pid) binding is not isolated. Isolating the pid alone would need the same transaction id on two backends, which the database does not allow.
+  2. **Incorrect tenant (nit).** The probe minted for an operator with no south membership, so it passed for lack of membership. Disposition: fixed at `58b4ca5`; it now mints for a genuine south member.
+  3. **Lease window (important, a flake risk, not a false pass).** A 1.5 s lease could expire on a slow runner before the live-lease clear, and the clear would then be accepted. Disposition: fixed at `58b4ca5`: an 8 s lease and a 9 s wait.
+  4. **Stale capability (nit).** The refusal comes from the lease state, not the token, so the probe does not show the token specifically gets no authority. Disposition: comment corrected at `58b4ca5`. A probe that isolates the token while the lease is live is not written.
+  5. **Shared verifier message (nit).** `authority assertion refused` covers all verifier failures, so the message does not separate the rules. Disposition: accepted. Each probe is attributed by its same-shape positive control and by changing one variable only.
+  6. **Secrets (none found).** The probes select only purpose and tenant, and failures print only rows, code and message.
+- Not re-reviewed: the fixes at `58b4ca5`.
+
+## First review: `cadec797..049569d` (read-only, `aegis-security-reviewer`)
 
 - Scope read: the whole B1.6 diff (migration 037, the adversarial test file, `transaction.ts`, the test-count updates and the docs), with the migrations named in each claim (014, 016, 017, 018, 032, 033, 034, 035, 036). The reviewer had no git access and worked from the diff file. The execution guard was read in full by the reviewer for lines 82 to 206 and by the record author for lines 1 to 260. This is a read-only review, not a pass.
 - Findings and their disposition:
