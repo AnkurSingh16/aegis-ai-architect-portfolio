@@ -304,6 +304,11 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
   });
 });
 
+/** Reads one boolean that the database computes (for example a comparison on its own clock), through the administrator connection. */
+async function adminFlag(sql: string, params: unknown[]): Promise<boolean> {
+  return (await admin.query<{ flag: boolean }>(sql, params)).rows[0]!.flag;
+}
+
 /** Stored state of one approval, read through the administrator connection. Never returns the capability. */
 async function approvalState(approvalId: string) {
   return (await admin.query<{ status: string; requested_by: string; approved_by: string | null; consumed: boolean }>(
@@ -825,14 +830,17 @@ function tracked<T>(label: string, promise: Promise<T>): Promise<T> {
   );
 }
 
-/** Classifies a racing operation. Only a database refusal (42501, P0001) or serialization failure (40001) is accepted as a refusal. */
-async function classifyRace(run: Promise<unknown>): Promise<'ok' | 'false' | 'refused'> {
+/** The exact outcome of one racing operation: a success, the definer's boolean false, or a refusal with its SQLSTATE and message. */
+type RaceOutcome = { kind: 'ok' } | { kind: 'false' } | { kind: 'refused'; code: string; message: string };
+
+/** Classifies a racing operation. Only a verified-grant or guard refusal (SQLSTATE 42501) is a refusal; any other failure fails the probe. */
+async function classifyRace(run: Promise<unknown>): Promise<RaceOutcome> {
   try {
     const value = await run;
-    return value === false ? 'false' : 'ok';
+    return value === false ? { kind: 'false' } : { kind: 'ok' };
   } catch (error) {
-    const code = (error as { code?: string }).code;
-    if (code === '42501' || code === 'P0001' || code === '40001') return 'refused';
+    const failure = error as { code?: string; message?: string };
+    if (failure.code === '42501') return { kind: 'refused', code: failure.code, message: failure.message ?? '' };
     throw error;
   }
 }
@@ -848,7 +856,7 @@ describe('B1.6 barrier races (administrator row locks fix the order; independent
     const consume = () => approvals.consume({ approvalId, tenantId: north.tenantId, executionId, toolName: 'b16-life-tool',
       actionDigest: 'd'.repeat(64), identity: operator, leaseToken: token });
     const lock = await holdLock('SELECT approval_id FROM aegis.tool_approvals WHERE approval_id = $1 FOR UPDATE', [approvalId]);
-    let outcomes: Array<'ok' | 'false' | 'refused'>;
+    let outcomes: RaceOutcome[];
     try {
       const first = classifyRace(consume());
       const second = classifyRace(consume());
@@ -858,8 +866,8 @@ describe('B1.6 barrier races (administrator row locks fix the order; independent
     } finally {
       await lock.release().catch(() => undefined);
     }
-    expect(outcomes.filter((o) => o === 'ok')).toHaveLength(1);
-    expect(outcomes.filter((o) => o !== 'ok')).toHaveLength(1);
+    // Production READ COMMITTED: the second consumption re-evaluates the row after the first commits, finds it consumed, and returns false.
+    expect(outcomes.map((o) => o.kind).sort()).toEqual(['false', 'ok']);
     expect(await approvalState(approvalId)).toMatchObject({ status: 'consumed', consumed: true });
     expect(await adminCount('SELECT 1 FROM aegis.tool_approvals WHERE approval_id = $1 AND consumed_at IS NOT NULL', [approvalId])).toBe(1);
   }, 30_000);
@@ -870,20 +878,23 @@ describe('B1.6 barrier races (administrator row locks fix the order; independent
     const approvals = createPostgresApprovalStore(app);
     const { executionId, token } = await startClaimed(store, `b16-expire-race-${randomUUID()}`, 5 * 60 * 1000);
     const approvalId = await approvals.create({ tenantId: north.tenantId, executionId, toolName: 'b16-life-tool', actionDigest: 'd'.repeat(64),
-      identity: operator, expiresAt: new Date(Date.now() + 2000), leaseToken: token });
+      identity: operator, expiresAt: new Date(Date.now() + 3000), leaseToken: token });
     expect(await approvalState(approvalId)).toMatchObject({ status: 'pending' }); // positive control: the request is genuine before the race
     const lock = await holdLock('SELECT approval_id FROM aegis.tool_approvals WHERE approval_id = $1 FOR UPDATE', [approvalId]);
-    let decision: 'ok' | 'false' | 'refused';
+    let decision: RaceOutcome;
     try {
       const pending = classifyRace(approvals.approve(approvalId, north.tenantId, approver));
       await waitForBlocked(1);
-      await sleep(2500); // wall-clock expiry passes while the decision is queued
+      // Non-vacuous: the approval is still live on the database clock when the decision queues, and expired when the lock is released.
+      expect(await adminFlag('SELECT expires_at > clock_timestamp() AS flag FROM aegis.tool_approvals WHERE approval_id = $1', [approvalId])).toBe(true);
+      await sleep(3500); // wall-clock expiry passes while the decision is queued
+      expect(await adminFlag('SELECT expires_at <= clock_timestamp() AS flag FROM aegis.tool_approvals WHERE approval_id = $1', [approvalId])).toBe(true);
       await lock.release();
       decision = await pending;
     } finally {
       await lock.release().catch(() => undefined);
     }
-    expect(decision).not.toBe('ok');
+    expect(decision).toEqual({ kind: 'false' }); // approval_decide returns false for an expired approval (migration 036)
     expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
   }, 30_000);
 
@@ -893,7 +904,7 @@ describe('B1.6 barrier races (administrator row locks fix the order; independent
     const approvals = createPostgresApprovalStore(app);
     const { executionId, token } = await startClaimed(store, `b16-cancel-race-${randomUUID()}`, 5 * 60 * 1000);
     const lock = await holdLock('SELECT execution_id FROM aegis.workflow_executions WHERE execution_id = $1 FOR UPDATE', [executionId]);
-    let requestOutcome: 'ok' | 'false' | 'refused';
+    let requestOutcome: RaceOutcome;
     let cancelOutcome: unknown;
     try {
       const request = classifyRace(requestApproval(executionId, token));
@@ -913,13 +924,15 @@ describe('B1.6 barrier races (administrator row locks fix the order; independent
     // If a request was created, it is pending; a decision after the recorded cancellation is refused by the database and the
     // approval can never be consumed. If no request was created, none exists.
     const created = await approvalCountFor(executionId);
-    expect(created).toBe(requestOutcome === 'ok' ? 1 : 0);
+    // The request either succeeds before the cancellation is recorded, or is refused by the live-attempt guard with its exact message.
+    expect(requestOutcome.kind === 'ok' || (requestOutcome.kind === 'refused' && requestOutcome.code === '42501' && liveRefusal.test(requestOutcome.message))).toBe(true);
+    expect(created).toBe(requestOutcome.kind === 'ok' ? 1 : 0);
     if (created === 1) {
       const [row] = (await admin.query<{ approval_id: string }>('SELECT approval_id FROM aegis.tool_approvals WHERE execution_id = $1', [executionId])).rows;
       const approvalId = row!.approval_id;
-      expect(await classifyRace(approvals.approve(approvalId, north.tenantId, approver))).toBe('false');
+      expect(await classifyRace(approvals.approve(approvalId, north.tenantId, approver))).toEqual({ kind: 'false' });
       expect(await classifyRace(approvals.consume({ approvalId, tenantId: north.tenantId, executionId, toolName: 'b16-life-tool',
-        actionDigest: 'd'.repeat(64), identity: operator, leaseToken: token }))).not.toBe('ok');
+        actionDigest: 'd'.repeat(64), identity: operator, leaseToken: token }))).toEqual({ kind: 'false' });
       expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
     }
   }, 30_000);
@@ -980,7 +993,7 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     const ownerB = `b16-tr-b-${randomUUID()}`;
     const execLock = await holdLock('SELECT execution_id FROM aegis.workflow_executions WHERE execution_id = $1 FOR UPDATE', [a.executionId]);
     let takeover: unknown;
-    let consumption: 'ok' | 'false' | 'refused';
+    let consumption: RaceOutcome;
     try {
       // The takeover's eligibility is decided in its WHERE clause, so A's lease must have expired before the takeover starts.
       await sleep(3500);
@@ -998,7 +1011,7 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     expect(takeover).not.toBeNull();
     // The consumption read A's capability after the takeover committed: its liveness check fails, and the approval stays approved.
     // The lease check in the consumption definer (migration 035) returns false once A's lease is taken over: exactly false, not a refusal.
-    expect(consumption).toBe('false');
+    expect(consumption).toEqual({ kind: 'false' });
     expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', consumed: false });
     const tokenB = storeB.leaseCapability(a.executionId, ownerB);
     expect(typeof tokenB).toBe('string');
