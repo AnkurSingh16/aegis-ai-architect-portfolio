@@ -894,7 +894,9 @@ describe('B1.6 barrier races (administrator row locks fix the order; independent
     } finally {
       await lock.release().catch(() => undefined);
     }
-    expect(decision).toEqual({ kind: 'false' }); // approval_decide returns false for an expired approval (migration 036)
+    // The decision queued on the row lock. When the lock is released the approval has expired, and the tool_approvals transition trigger refuses
+    // the decision (migration 034). A decision that finds no live pending row instead returns false, because no row is updated; that case is not this one.
+    expect(decision).toEqual({ kind: 'refused', code: '42501', message: 'tool approval cannot be decided' });
     expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
   }, 30_000);
 
