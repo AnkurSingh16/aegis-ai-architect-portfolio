@@ -393,17 +393,21 @@ describe('B1.6 approval path through production workflow code (runtime identitie
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/** Classifies a database refusal. Resolves to the SQLSTATE; any other outcome, including success, fails the probe. */
-async function refusedAs(run: () => Promise<unknown>): Promise<'42501' | 'P0001'> {
+/** Asserts a refusal with SQLSTATE 42501 and the exact expected message. Any other outcome, including success, fails the probe. */
+async function refusedAs(run: () => Promise<unknown>, expected: RegExp): Promise<void> {
   try {
     await run();
   } catch (error) {
-    const code = (error as { code?: string }).code;
-    if (code === '42501' || code === 'P0001') return code;
-    throw error;
+    const failure = error as { code?: string; message?: string };
+    if (failure.code !== '42501') throw error;
+    expect(failure.message).toMatch(expected);
+    return;
   }
   throw new Error('expected the database to refuse, but it accepted the operation');
 }
+
+/** The approval request guard refuses a request whose lease is not live for the requester (migration 035). */
+const liveRefusal = /approval request requires the live attempt of the requester/;
 
 /** Starts an execution through the production store and claims it. Returns the capability in memory only; never logged. */
 async function startClaimed(store: ReturnType<typeof createDurableStore>, owner: string, leaseMs: number) {
@@ -437,7 +441,7 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     const first = await requestApproval(executionId, token); // positive control: the live lease authorises a request
     expect(await approvalState(first)).toMatchObject({ status: 'pending', consumed: false });
     await sleep(2500);
-    expect(await refusedAs(() => requestApproval(executionId, token))).toMatch(/^(42501|P0001)$/);
+    await refusedAs(() => requestApproval(executionId, token), liveRefusal);
     expect(await approvalCountFor(executionId)).toBe(1);
   }, 20_000);
 
@@ -451,7 +455,7 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     expect(await storeB.claim(a.executionId, north.tenantId, ownerB, now, new Date(now.getTime() + 5 * 60 * 1000))).not.toBeNull();
     const tokenB = storeB.leaseCapability(a.executionId, ownerB);
     expect(typeof tokenB).toBe('string');
-    expect(await refusedAs(() => requestApproval(a.executionId, a.token))).toMatch(/^(42501|P0001)$/);
+    await refusedAs(() => requestApproval(a.executionId, a.token), liveRefusal);
     expect(await approvalCountFor(a.executionId)).toBe(0);
     const approvalId = await requestApproval(a.executionId, tokenB!); // positive control: the new holder's capability is authoritative
     expect(await approvalState(approvalId)).toMatchObject({ status: 'pending' });
@@ -469,7 +473,7 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     const tokenB = storeB.leaseCapability(a.executionId, owner);
     expect(typeof tokenB).toBe('string');
     expect(tokenB !== a.token).toBe(true); // boolean only: a failing diff must never print a capability value
-    expect(await refusedAs(() => requestApproval(a.executionId, a.token))).toMatch(/^(42501|P0001)$/);
+    await refusedAs(() => requestApproval(a.executionId, a.token), liveRefusal);
     expect(await approvalCountFor(a.executionId)).toBe(0);
     const approvalId = await requestApproval(a.executionId, tokenB!); // positive control
     expect(await approvalState(approvalId)).toMatchObject({ status: 'pending' });
@@ -489,7 +493,7 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     expect(await adminCount("SELECT 1 FROM aegis.workflow_executions WHERE execution_id = $1 AND state = 'retry_wait' AND lease_owner IS NULL",
       [executionId])).toBe(1);
     expect(await capabilityCountFor(executionId)).toBe(0);
-    expect(await refusedAs(() => requestApproval(executionId, token))).toMatch(/^(42501|P0001)$/);
+    await refusedAs(() => requestApproval(executionId, token), liveRefusal);
     expect(await approvalCountFor(executionId)).toBe(1);
   }, 20_000);
 
@@ -514,7 +518,7 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     expect(await adminCount("SELECT 1 FROM aegis.workflow_executions WHERE execution_id = $1 AND state = 'pending' AND lease_owner IS NULL",
       [executionId])).toBe(1);
     expect(await capabilityCountFor(executionId)).toBe(0);
-    expect(await refusedAs(() => requestApproval(executionId, rolledBackToken))).toMatch(/^(42501|P0001)$/);
+    await refusedAs(() => requestApproval(executionId, rolledBackToken), liveRefusal);
     const now = new Date();
     expect(await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 60_000))).not.toBeNull(); // positive control
     expect(await capabilityCountFor(executionId)).toBe(1);
@@ -527,7 +531,7 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     expect(await approvalState(await requestApproval(executionId, token))).toMatchObject({ status: 'pending' }); // positive control
     const restarted = createDurableStore(authorisedRunner(app, operator));
     expect(restarted.leaseCapability(executionId, owner) === undefined).toBe(true);
-    expect(await refusedAs(() => requestApproval(executionId, randomBytes(32).toString('base64')))).toMatch(/^(42501|P0001)$/);
+    await refusedAs(() => requestApproval(executionId, randomBytes(32).toString('base64')), liveRefusal);
     expect(await approvalCountFor(executionId)).toBe(1);
     const columns = (await admin.query<{ column_name: string }>(
       `SELECT column_name FROM information_schema.columns WHERE table_schema = 'aegis_authority' AND table_name = 'workflow_lease_capabilities'`))
@@ -552,7 +556,7 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
   it('cross-tenant capability: a south principal cannot create an approval on a north execution with the north capability', async () => {
     const store = createDurableStore(authorisedRunner(app, operator));
     const { executionId, token } = await startClaimed(store, `b16-cross-${randomUUID()}`, 5 * 60 * 1000);
-    expect(await refusedAs(() => requestApproval(executionId, token, outsider, south.tenantId))).toMatch(/^(42501|P0001)$/);
+    await refusedAs(() => requestApproval(executionId, token, outsider, south.tenantId), liveRefusal);
     expect(await approvalCountFor(executionId)).toBe(0);
     await requestApproval(executionId, token); // positive control: the same capability works for its own tenant
     expect(await approvalCountFor(executionId)).toBe(1);
@@ -563,7 +567,7 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     const owner = `b16-owner-${randomUUID()}`;
     const { executionId, token } = await startClaimed(store, owner, 5 * 60 * 1000);
     expect(store.leaseCapability(executionId, `${owner}-other`) === undefined).toBe(true);
-    expect(await refusedAs(() => requestApproval(executionId, ''))).toMatch(/^(42501|P0001)$/);
+    await refusedAs(() => requestApproval(executionId, ''), liveRefusal);
     expect(await approvalCountFor(executionId)).toBe(0);
     await requestApproval(executionId, token); // positive control: the holder's own owner label and capability
     expect(await approvalCountFor(executionId)).toBe(1);
@@ -769,7 +773,7 @@ describe('B1.6 attempt-transition and workflow invariant matrix (migration 036 g
       }
     }
     expect(await executionRow(executionId)).toMatchObject({ state: 'failed', attempts: 10, max_attempts: 10 });
-    expect(await refusedAs(() => store.requeue(executionId, north.tenantId, actor, 'b16 at cap', new Date()))).toMatch(/^(42501|P0001)$/);
+    await refusedAs(() => store.requeue(executionId, north.tenantId, actor, 'b16 at cap', new Date()), /recovery budget is exhausted/);
     expect(await executionRow(executionId)).toMatchObject({ state: 'failed', attempts: 10, max_attempts: 10 });
   }, 60_000);
 });
@@ -910,7 +914,7 @@ describe('B1.6 barrier races (administrator row locks fix the order; independent
     // Requester derived from the verified grant, not from the supplied actor string. The execution was only claimed, so it stays pending.
     expect(await executionRow(executionId)).toMatchObject({ cancel_requested: true, cancel_requested_by: operator.subject, state: 'pending' });
     // Whichever order the locks served, no approval can be requested after the cancellation is recorded.
-    expect(await refusedAs(() => requestApproval(executionId, token))).toMatch(/^(42501|P0001)$/);
+    await refusedAs(() => requestApproval(executionId, token), liveRefusal);
     // The lock order is not fixed by this test (both operations queue on the same row), so the assertions below hold for either order.
     // If a request was created, it is pending; a decision after the recorded cancellation is refused by the database and the
     // approval can never be consumed. If no request was created, none exists.
@@ -1658,5 +1662,108 @@ describe('B1.6 direct calls to the verifier and the grant function, and starter 
     // A new claim by another owner succeeds through the capability path.
     const successor = `b16-lease-successor-${randomUUID()}`;
     expect(await store.claim(executionId, north.tenantId, successor, new Date(), new Date(Date.now() + 60_000))).not.toBeNull();
+  }, 30_000);
+});
+
+describe('B1.6 non-state column guards (direct writes by the starter, runtime login, exact refusals and stored-state checks)', () => {
+  const stored = async (executionId: string) => (await admin.query<{ state: string; next_attempt_at: Date | null; last_error_class: string | null }>(
+    'SELECT state, next_attempt_at, last_error_class FROM aegis.workflow_executions WHERE execution_id = $1', [executionId])).rows[0]!;
+
+  it('next_attempt_at and last_error_class: direct changes without a state transition are refused; the production retry transition writes both (positive control)', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const { executionId } = await store.createExecution(north.tenantId, `b16-cg-retry-${randomUUID()}`, 3, 'b16-column-guard');
+    const owner = `b16-cg-retry-owner-${randomUUID()}`;
+    const now = new Date();
+    const claimed = await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 5 * 60 * 1000));
+    expect(claimed).not.toBeNull();
+    const started = await startAttempt(store, executionId, owner, claimed!, now);
+
+    // Positive control: the production failure path (running to retry_wait, holder presents its capability) writes the schedule and class.
+    const retryAt = new Date(now.getTime() + 60 * 60 * 1000);
+    await store.transition({ executionId, tenantId: north.tenantId, owner, expectedVersion: started.version, state: 'retry_wait',
+      attempts: started.attempts, nextAttemptAt: retryAt, lastErrorClass: 'retryable', keepLease: false,
+      leaseExpiresAt: new Date(now.getTime() + 5 * 60 * 1000), now });
+    const before = await stored(executionId);
+    expect(before.state).toBe('retry_wait');
+    expect(before.last_error_class).toBe('retryable');
+    expect(before.next_attempt_at?.getTime()).toBe(retryAt.getTime());
+
+    // Same-statement control: the same UPDATE shape with an unchanged value is allowed, so the refusal below concerns the change itself.
+    const unchanged = await rawAttempt(operator, 'workflow_drive', null,
+      'UPDATE aegis.workflow_executions SET next_attempt_at = next_attempt_at WHERE execution_id = $1 AND tenant_id = $2', [executionId, north.tenantId]);
+    expect(unchanged).toEqual({ rows: 1 });
+
+    // Attack 1: move the retry schedule directly. State is unchanged, so the guard's schedule rule applies.
+    const schedule = await rawAttempt(operator, 'workflow_drive', null,
+      "UPDATE aegis.workflow_executions SET next_attempt_at = now() - interval '1 hour' WHERE execution_id = $1 AND tenant_id = $2", [executionId, north.tenantId]);
+    expect(schedule.code).toBe('42501');
+    expect(schedule.message).toMatch(/^retry schedule changes only with a state transition$/);
+    expect((await stored(executionId)).next_attempt_at?.getTime()).toBe(retryAt.getTime());
+
+    // Attack 2: rewrite the error classification directly. The schedule is unchanged, so the classification rule is the one reached.
+    const classification = await rawAttempt(operator, 'workflow_drive', null,
+      "UPDATE aegis.workflow_executions SET last_error_class = 'forged' WHERE execution_id = $1 AND tenant_id = $2", [executionId, north.tenantId]);
+    expect(classification.code).toBe('42501');
+    expect(classification.message).toMatch(/^error classification changes only with a state transition$/);
+    const after = await stored(executionId);
+    expect(after.last_error_class).toBe('retryable');
+    expect(after.next_attempt_at?.getTime()).toBe(retryAt.getTime());
+    expect(after.state).toBe('retry_wait');
+  }, 30_000);
+
+  it('cancel_requested and cancel_reason: a recorded request cannot be cleared or its reason rewritten directly; the production request path records it (positive control)', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const { executionId } = await store.createExecution(north.tenantId, `b16-cg-cancel-${randomUUID()}`, 3, 'b16-column-guard');
+    const owner = `b16-cg-cancel-owner-${randomUUID()}`;
+    const now = new Date();
+    const claimed = await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 5 * 60 * 1000));
+    expect(claimed).not.toBeNull();
+    await startAttempt(store, executionId, owner, claimed!, now);
+
+    // Positive control: the production request path records the flag, the requester (derived from the verified grant) and the reason.
+    expect(await store.requestCancel(executionId, north.tenantId, new Date(), 'b16-cg-actor', 'b16 reason')).toBe('cancel_requested');
+    expect(await executionRow(executionId)).toMatchObject({ state: 'running', cancel_requested: true, cancel_requested_by: operator.subject,
+      cancel_reason: 'b16 reason' });
+
+    // Attack 1: clear the recorded request. The flag may only go from false to true.
+    const cleared = await rawAttempt(operator, 'workflow_drive', null,
+      'UPDATE aegis.workflow_executions SET cancel_requested = false WHERE execution_id = $1 AND tenant_id = $2', [executionId, north.tenantId]);
+    expect(cleared.code).toBe('42501');
+    expect(cleared.message).toMatch(/^cancellation flag changes only from false to true$/);
+
+    // Attack 2: rewrite the recorded reason. It is recorded once.
+    const rewritten = await rawAttempt(operator, 'workflow_drive', null,
+      "UPDATE aegis.workflow_executions SET cancel_reason = 'forged reason' WHERE execution_id = $1 AND tenant_id = $2", [executionId, north.tenantId]);
+    expect(rewritten.code).toBe('42501');
+    expect(rewritten.message).toMatch(/^cancellation reason is immutable$/);
+
+    expect(await executionRow(executionId)).toMatchObject({ state: 'running', cancel_requested: true, cancel_requested_by: operator.subject,
+      cancel_reason: 'b16 reason' });
+  }, 30_000);
+});
+
+describe('B1.6 wrong capability on a live lease (runtime login, genuine-capability control, exact refusal)', () => {
+  it('a presented token that is not the live capability is refused by the digest check; the same statement with the genuine capability passes (positive control)', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const { executionId } = await store.createExecution(north.tenantId, `b16-live-token-${randomUUID()}`, 3, 'b16-live-token');
+    const owner = `b16-live-token-owner-${randomUUID()}`;
+    const now = new Date();
+    const claimed = await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 5 * 60 * 1000));
+    expect(claimed).not.toBeNull();
+    const genuine = store.leaseCapability(executionId, owner);
+    expect(typeof genuine).toBe('string');
+    // The same statement in both cases: a pending claim starts an attempt, which needs the holder's capability.
+    const sql = "UPDATE aegis.workflow_executions SET state = 'running', attempts = attempts + 1, version = version + 1 WHERE execution_id = $1 AND tenant_id = $2";
+    const params = [executionId, north.tenantId];
+
+    // Attack: the lease is live and held by this owner, but the presented token is not its capability.
+    const forged = await rawAttempt(operator, 'workflow_drive', randomBytes(32).toString('base64'), sql, params);
+    expect(forged.code).toBe('42501');
+    expect(forged.message).toMatch(/^workflow lease holder is not asserted$/);
+
+    // Positive control: the genuine capability, same statement, passes the holder check and changes the row (rolled back by the probe).
+    expect(await rawAttempt(operator, 'workflow_drive', genuine!, sql, params)).toEqual({ rows: 1 });
+
+    expect(await executionRow(executionId)).toMatchObject({ state: 'pending', attempts: claimed!.attempts, lease_owner: owner });
   }, 30_000);
 });
