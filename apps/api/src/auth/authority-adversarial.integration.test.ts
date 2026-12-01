@@ -1624,10 +1624,10 @@ describe('B1.6 direct calls to the verifier and the grant function, and starter 
     const live = await rawAttempt(operator, 'workflow_drive', null, clearSql, [executionId]);
     expect(live.code).toBe('42501');
     expect(live.message).toMatch(/workflow lease holder is not asserted/);
-    // A different member cannot clear a lease at all: the starter gate refuses it.
+    // A different member cannot clear a lease: the update policy (wf_update_starter, migration 033) matches no row for a non-starter, so the
+    // statement changes zero rows with no error. The guard's own starter check is a second layer that this path does not reach.
     const notStarter = await rawAttempt(other, 'workflow_drive', null, clearSql, [executionId]);
-    expect(notStarter.code).toBe('42501');
-    expect(notStarter.message).toMatch(/workflow authority refused/);
+    expect(notStarter).toEqual({ rows: 0 });
     expect((await executionRow(executionId)).lease_owner).toBe(owner);
 
     // Expired lease: the starter's clear is accepted without a capability, and it changes no state.
