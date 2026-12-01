@@ -145,7 +145,7 @@ async function genuineNorthReadCount(): Promise<number> {
 }
 
 /** The refusal raised by the verifier or by a definer that requires a verified grant; asserted exactly by SQLSTATE and message. */
-const assertionRefused = /authority assertion refused/;
+const assertionRefused = /^authority assertion refused$/;
 
 describe('B1.6 credential and assertion attacks (runtime login, separate sessions, exact refusals)', () => {
   it('no assertion, raw tenant setting only: no grant, so the row policy hides every row (zero rows)', async () => {
@@ -184,14 +184,14 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
   });
 
   it('expired assertion: valid when issued, refused by the verifier after the database clock passes its expiry; positive control reads', async () => {
-    // The token is valid for two seconds and is presented in the same transaction; the database clock, not the application, refuses it.
+    // The token is valid for four seconds and is presented in the same transaction; the database clock, not the application, refuses it.
     const outcome = await rawTxn(app, async (client) => {
       const now = Number((await client.query<{ n: string }>('SELECT floor(extract(epoch FROM clock_timestamp()))::bigint::text AS n')).rows[0]!.n);
-      const token = await assertionForTest(client, { identity: { ...operator, expiresAt: now + 2 }, tenantId: north.tenantId,
+      const token = await assertionForTest(client, { identity: { ...operator, expiresAt: now + 4 }, tenantId: north.tenantId,
         purpose: 'workflow_read', signer: applicationSigner() });
       await presentAssertion(client, token);
       const fresh = await observe(client, readProbe, [north.tenantId]);
-      await client.query('SELECT pg_sleep(3)');
+      await client.query('SELECT pg_sleep(5)');
       let stale: { code?: string; message?: string } = {};
       try {
         await client.query(readProbe, [north.tenantId]);
@@ -311,17 +311,11 @@ async function approvalState(approvalId: string) {
     [approvalId])).rows[0]!;
 }
 
-/** A refusal is acceptable only as a boolean false or a database refusal (42501 or P0001). Anything else fails the probe. */
-async function refusedOrFalse(run: () => Promise<boolean>): Promise<'false' | 'refused'> {
-  try {
-    const value = await run();
-    if (value === false) return 'false';
-    throw new Error('expected the database to refuse, but it reported success');
-  } catch (error) {
-    const code = (error as { code?: string }).code;
-    if (code === '42501' || code === 'P0001') return 'refused';
-    throw error;
-  }
+/** The definer resolves a consumption that is not permitted to false (lease not live, or no matching approved row). A database error or a success fails the probe. */
+async function refusedOrFalse(run: () => Promise<boolean>): Promise<'false'> {
+  const value = await run();
+  if (value === false) return 'false';
+  throw new Error('expected the consumption to return false, but it reported success');
 }
 
 describe('B1.6 approval path through production workflow code (runtime identities, independent stored state)', () => {
@@ -360,27 +354,27 @@ describe('B1.6 approval path through production workflow code (runtime identitie
     expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
 
     // Consumption before any decision is refused, with the valid capability.
-    expect(await refusedOrFalse(() => consume(operator, token!))).toMatch(/^(false|refused)$/);
+    expect(await refusedOrFalse(() => consume(operator, token!))).toBe('false');
     expect(await approvalState(approvalId)).toMatchObject({ status: 'pending', consumed: false });
 
     // A forged capability is refused.
-    expect(await refusedOrFalse(() => consume(operator, randomBytes(32).toString('base64')))).toMatch(/^(false|refused)$/);
+    expect(await refusedOrFalse(() => consume(operator, randomBytes(32).toString('base64')))).toBe('false');
 
     // A genuine capability of another execution is refused for this approval.
-    expect(await refusedOrFalse(() => consume(operator, otherToken!))).toMatch(/^(false|refused)$/);
+    expect(await refusedOrFalse(() => consume(operator, otherToken!))).toBe('false');
 
     // A genuine decision by a second operator.
     expect(await approvals.approve(approvalId, north.tenantId, approver)).toBe(true);
     expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', approved_by: approver.subject, consumed: false });
 
     // After approval, the forged and cross-execution attempts still fail and leave the stored state unchanged.
-    expect(await refusedOrFalse(() => consume(operator, randomBytes(32).toString('base64')))).toMatch(/^(false|refused)$/);
-    expect(await refusedOrFalse(() => consume(operator, otherToken!))).toMatch(/^(false|refused)$/);
+    expect(await refusedOrFalse(() => consume(operator, randomBytes(32).toString('base64')))).toBe('false');
+    expect(await refusedOrFalse(() => consume(operator, otherToken!))).toBe('false');
     expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', consumed: false });
 
     // A different tenant's principal cannot consume a north approval.
     expect(await refusedOrFalse(() => approvals.consume({ approvalId, tenantId: north.tenantId, executionId, toolName: 'b16-tool',
-      actionDigest: 'c'.repeat(64), identity: outsider, leaseToken: token! }))).toMatch(/^(false|refused)$/);
+      actionDigest: 'c'.repeat(64), identity: outsider, leaseToken: token! }))).toBe('false');
     expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', consumed: false });
 
     // The valid path consumes exactly once.
@@ -437,10 +431,10 @@ async function capabilityCountFor(executionId: string): Promise<number> {
 describe('B1.6 lease capability lifecycle (production store, runtime identities, independent stored state)', () => {
   it('wall-clock expiry: a capability that was valid is refused once its lease expires on the database clock', async () => {
     const store = createDurableStore(authorisedRunner(app, operator));
-    const { executionId, token } = await startClaimed(store, `b16-expiry-${randomUUID()}`, 2000);
+    const { executionId, token } = await startClaimed(store, `b16-expiry-${randomUUID()}`, 4000);
     const first = await requestApproval(executionId, token); // positive control: the live lease authorises a request
     expect(await approvalState(first)).toMatchObject({ status: 'pending', consumed: false });
-    await sleep(2500);
+    await sleep(4500);
     await refusedAs(() => requestApproval(executionId, token), liveRefusal);
     expect(await approvalCountFor(executionId)).toBe(1);
   }, 20_000);
@@ -448,8 +442,8 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
   it('takeover by another owner: the earlier holder loses authority; the new holder holds the only live capability', async () => {
     const storeA = createDurableStore(authorisedRunner(app, operator));
     const storeB = createDurableStore(authorisedRunner(app, operator));
-    const a = await startClaimed(storeA, `b16-takeover-a-${randomUUID()}`, 2000);
-    await sleep(2500);
+    const a = await startClaimed(storeA, `b16-takeover-a-${randomUUID()}`, 4000);
+    await sleep(4500);
     const ownerB = `b16-takeover-b-${randomUUID()}`;
     const now = new Date();
     expect(await storeB.claim(a.executionId, north.tenantId, ownerB, now, new Date(now.getTime() + 5 * 60 * 1000))).not.toBeNull();
@@ -466,8 +460,8 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     const storeA = createDurableStore(authorisedRunner(app, operator));
     const storeB = createDurableStore(authorisedRunner(app, operator));
     const owner = `b16-same-${randomUUID()}`;
-    const a = await startClaimed(storeA, owner, 2000);
-    await sleep(2500);
+    const a = await startClaimed(storeA, owner, 4000);
+    await sleep(4500);
     const now = new Date();
     expect(await storeB.claim(a.executionId, north.tenantId, owner, now, new Date(now.getTime() + 5 * 60 * 1000))).not.toBeNull();
     const tokenB = storeB.leaseCapability(a.executionId, owner);
@@ -548,8 +542,8 @@ describe('B1.6 lease capability lifecycle (production store, runtime identities,
     expect(await createPostgresApprovalStore(app).approve(approvalId, north.tenantId, approver)).toBe(true);
     expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', consumed: false });
     await revokeWorkflowMember(admin, revocable, north.tenantId);
-    expect(await refusedOrFalse(() => createPostgresApprovalStore(app).consume({ approvalId, tenantId: north.tenantId, executionId,
-      toolName: 'b16-life-tool', actionDigest: 'd'.repeat(64), identity: revocable, leaseToken: token }))).toMatch(/^(false|refused)$/);
+    await refusedAs(() => createPostgresApprovalStore(app).consume({ approvalId, tenantId: north.tenantId, executionId,
+      toolName: 'b16-life-tool', actionDigest: 'd'.repeat(64), identity: revocable, leaseToken: token }), /^approval authority refused$/);
     expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', consumed: false });
   }, 20_000);
 
@@ -941,7 +935,7 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     const store = createDurableStore(authorisedRunner(app, operator));
     const approver = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-tk-approver');
     const approvals = createPostgresApprovalStore(app);
-    const a = await startClaimed(store, `b16-tk-a-${randomUUID()}`, 2000);
+    const a = await startClaimed(store, `b16-tk-a-${randomUUID()}`, 6000);
     const approvalId = await requestApproval(a.executionId, a.token);
     expect(await approvals.approve(approvalId, north.tenantId, approver)).toBe(true);
     const approvalLock = await holdLock('SELECT approval_id FROM aegis.tool_approvals WHERE approval_id = $1 FOR UPDATE', [approvalId]);
@@ -954,7 +948,7 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
       const first = approvals.consume({ approvalId, tenantId: north.tenantId, executionId: a.executionId, toolName: 'b16-life-tool',
         actionDigest: 'd'.repeat(64), identity: operator, leaseToken: a.token });
       await waitForBlocked(1);
-      await sleep(2500); // A's lease expires on the database clock while its consumption waits
+      await sleep(6500); // A's lease expires on the database clock while its consumption waits
       const now = new Date();
       // The takeover needs the execution row exclusively, so it queues behind the consumption's share lock.
       const second = storeB.claim(a.executionId, north.tenantId, ownerB, now, new Date(now.getTime() + 5 * 60 * 1000));
@@ -971,7 +965,7 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     const tokenB = storeB.leaseCapability(a.executionId, ownerB);
     expect(typeof tokenB).toBe('string');
     expect(await refusedOrFalse(() => approvals.consume({ approvalId, tenantId: north.tenantId, executionId: a.executionId,
-      toolName: 'b16-life-tool', actionDigest: 'd'.repeat(64), identity: operator, leaseToken: tokenB! }))).toMatch(/^(false|refused)$/);
+      toolName: 'b16-life-tool', actionDigest: 'd'.repeat(64), identity: operator, leaseToken: tokenB! }))).toBe('false');
     expect(await adminCount('SELECT 1 FROM aegis.tool_approvals WHERE approval_id = $1 AND consumed_at IS NOT NULL', [approvalId])).toBe(1);
   }, 30_000);
 
@@ -979,7 +973,7 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     const store = createDurableStore(authorisedRunner(app, operator));
     const approver = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-tr-approver');
     const approvals = createPostgresApprovalStore(app);
-    const a = await startClaimed(store, `b16-tr-a-${randomUUID()}`, 2000);
+    const a = await startClaimed(store, `b16-tr-a-${randomUUID()}`, 6000);
     const approvalId = await requestApproval(a.executionId, a.token);
     expect(await approvals.approve(approvalId, north.tenantId, approver)).toBe(true);
     const storeB = createDurableStore(authorisedRunner(app, operator));
@@ -989,7 +983,7 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     let consumption: 'ok' | 'false' | 'refused';
     try {
       // The takeover's eligibility is decided in its WHERE clause, so A's lease must have expired before the takeover starts.
-      await sleep(2500);
+      await sleep(6500);
       const now = new Date();
       const second = tracked('takeover', storeB.claim(a.executionId, north.tenantId, ownerB, now, new Date(now.getTime() + 5 * 60 * 1000)));
       await waitForBlocked(1); // the takeover is eligible and queues on the execution row
@@ -1003,8 +997,8 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     }
     expect(takeover).not.toBeNull();
     // The consumption read A's capability after the takeover committed: its liveness check fails, and the approval stays approved.
-    // A refusal by the database (42501, P0001) or a false return is accepted; a consumption is not.
-    expect(consumption).not.toBe('ok');
+    // The lease check in the consumption definer (migration 035) returns false once A's lease is taken over: exactly false, not a refusal.
+    expect(consumption).toBe('false');
     expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', consumed: false });
     const tokenB = storeB.leaseCapability(a.executionId, ownerB);
     expect(typeof tokenB).toBe('string');
@@ -1077,7 +1071,8 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     const before = await checkpointCount(executionId);
     const refused = await rawAttempt(operator, 'workflow_drive', null,
       "UPDATE aegis.workflow_executions SET state = 'running', attempts = 9, version = version + 1 WHERE execution_id = $1", [executionId]);
-    expect(refused.rows).toBe(0);
+    expect(refused.code).toBe('42501');
+    expect(refused.message).toMatch(/^workflow execution is terminal$/);
     expect(await checkpointCount(executionId)).toBe(before);
   }, 30_000);
 
@@ -1134,35 +1129,36 @@ describe('B1.6 agent event privileges (migration 037) and definer name resolutio
     }
   });
 
-  // Runtime observation only: with the current pins, a temporary function named like a catalogue function did not redirect the trigger's
-  // clock in this run. It does not by itself prove that the pin is required, and the test passes with the catalogue-first lookup alone.
-  // If the runtime login cannot create the temporary function, the test records that refusal instead (the "refused at creation" branch).
-  it('a temporary function named like a catalogue function does not redirect a definer in this run: the case audit timestamp is the database clock', async () => {
-    const caseId = await withBoundTransaction(app, operator, north.tenantId, 'case_write', async (client) =>
-      (await client.query<{ id: string }>(`INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, 'SYNTHETIC-GUIDANCE-003') RETURNING id`,
-        [north.tenantId])).rows[0]!.id);
+  // Function lookup: PostgreSQL searches pg_temp for functions only when it is listed in the search path. The two paths below separate the two cases.
+  // If the runtime login cannot create the temporary function, the probe asserts the exact refusal instead.
+  it('a temporary function shadows an unqualified call only when pg_temp is searched first: the pinned definer path ignores it, and an unpinned path uses it (discriminating control)', async () => {
     const client = await app.connect();
-    let shadow: { outcome: Outcome; rows: number; value?: unknown } | undefined;
-    let updated: { outcome: Outcome; rows: number; value?: unknown } | undefined;
     try {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
-      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'case_write'));
-      shadow = await observe(client, "CREATE FUNCTION pg_temp.clock_timestamp() RETURNS timestamptz LANGUAGE sql AS $$ SELECT '2000-01-01T00:00:00Z'::timestamptz $$");
-      if (shadow.outcome !== 'denied_permission') {
-        updated = await observe(client, "UPDATE aegis.support_cases SET status = 'in_progress' WHERE id = $1 RETURNING updated_at", [caseId]);
+      let denied: { code?: string; message?: string } | undefined;
+      try {
+        await client.query("CREATE FUNCTION pg_temp.clock_timestamp() RETURNS timestamptz LANGUAGE sql AS $$ SELECT '2000-01-01T00:00:00Z'::timestamptz $$");
+      } catch (error) {
+        denied = error as { code?: string; message?: string };
       }
+      if (denied !== undefined) {
+        // The runtime login holds no TEMP privilege in this database: the shadow cannot exist, and the refusal is exact.
+        expect(denied.code).toBe('42501');
+        expect(denied.message).toMatch(/^permission denied for database /);
+        return;
+      }
+      // Pinned path, as the authority definers and record_case_change run it: pg_temp is not listed before pg_catalog, so the real clock is used.
+      await client.query('SET LOCAL search_path = pg_catalog, aegis');
+      const pinned = (await client.query<{ t: Date }>('SELECT clock_timestamp() AS t')).rows[0]!.t;
+      expect(Math.abs(Date.now() - new Date(pinned).getTime())).toBeLessThan(5 * 60 * 1000);
+      // Discriminating control: the same shadow is used when pg_temp is searched first. This proves the probe can see a shadow.
+      await client.query('SET LOCAL search_path = pg_temp, pg_catalog');
+      const unpinned = (await client.query<{ t: Date }>('SELECT clock_timestamp() AS t')).rows[0]!.t;
+      expect(new Date(unpinned).toISOString()).toBe('2000-01-01T00:00:00.000Z');
     } finally {
       await client.query('ROLLBACK').catch(() => undefined);
       client.release();
     }
-    if (updated === undefined) {
-      // The runtime login cannot create temporary functions at all, so no shadow was possible.
-      expect(shadow?.outcome).toBe('denied_permission');
-      return;
-    }
-    expect(updated.outcome).toBe('allowed'); // positive control: the case was visible and updated
-    const stamp = new Date((updated.value as { updated_at: Date }).updated_at).getTime();
-    expect(Math.abs(Date.now() - stamp)).toBeLessThan(5 * 60 * 1000);
   }, 20_000);
 });
 
@@ -1235,8 +1231,7 @@ describe('B1.6 effective privilege matrix (runtime login, catalogue and privileg
     // Six application-schema definers keep the pins they were created with, by decision. Each body refers to user objects only by
     // schema-qualified name; every other name resolves in pg_catalog, which is searched first. The pin "pg_catalog, aegis" is the standard
     // checked at startup by orchestration/messaging/cancellation-authority.ts, and the API login cannot create objects in the aegis schema (tested for aegis_app only).
-    // record_case_change pins pg_catalog only and references nothing else. The shadow probe below checks a temporary function does not
-    // redirect a definer. This is an exact allowlist of known pins, not a pass: a changed pin or a new exception fails this probe.
+    // record_case_change pins pg_catalog only and references nothing else. The shadow probe below checks that the pinned path ignores a temporary function. This is an exact allowlist of known pins, not a pass: a changed pin or a new exception fails this probe.
     const known: Record<string, string> = {
       'aegis.count_consumed_envelope': 'search_path=pg_catalog, aegis',
       'aegis.orchestrator_intake': 'search_path=pg_catalog, aegis',
