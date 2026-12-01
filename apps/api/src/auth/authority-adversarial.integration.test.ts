@@ -1630,9 +1630,22 @@ describe('B1.6 direct calls to the verifier and the grant function, and starter 
     expect(notStarter).toEqual({ rows: 0 });
     expect((await executionRow(executionId)).lease_owner).toBe(owner);
 
-    // Expired lease: the starter's clear is accepted without a capability, and it changes no state.
+    // Expired lease: the starter's clear is accepted without a capability. This write must commit, because the stored-state check that follows
+    // reads the row after it (rawAttempt always rolls back).
     await sleep(2000);
-    expect(await rawAttempt(operator, 'workflow_drive', null, clearSql, [executionId])).toEqual({ rows: 1 });
+    const committing = await app.connect();
+    try {
+      await committing.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      await presentAssertion(committing, await validToken(committing, operator, north.tenantId, 'workflow_drive'));
+      const cleared = await committing.query(clearSql, [executionId]);
+      expect(cleared.rowCount).toBe(1);
+      await committing.query('COMMIT');
+    } catch (error) {
+      await committing.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      committing.release();
+    }
     expect(await executionRow(executionId)).toMatchObject({ lease_owner: null, state: 'pending' });
     // The old capability has no authority after the clear: a running transition needs a valid lease.
     const stale = await rawAttempt(operator, 'workflow_drive', token!,
