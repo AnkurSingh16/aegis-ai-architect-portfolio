@@ -373,8 +373,8 @@ describe('B1.6 approval path through production workflow code (runtime identitie
     expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', consumed: false });
 
     // A different tenant's principal cannot consume a north approval.
-    expect(await refusedOrFalse(() => approvals.consume({ approvalId, tenantId: north.tenantId, executionId, toolName: 'b16-tool',
-      actionDigest: 'c'.repeat(64), identity: outsider, leaseToken: token! }))).toBe('false');
+    await refusedAs(() => approvals.consume({ approvalId, tenantId: north.tenantId, executionId, toolName: 'b16-tool',
+      actionDigest: 'c'.repeat(64), identity: outsider, leaseToken: token! }), /^approval authority refused$/);
     expect(await approvalState(approvalId)).toMatchObject({ status: 'approved', consumed: false });
 
     // The valid path consumes exactly once.
@@ -1144,10 +1144,10 @@ describe('B1.6 agent event privileges (migration 037) and definer name resolutio
       if (denied !== undefined) {
         // The runtime login holds no TEMP privilege in this database: the shadow cannot exist, and the refusal is exact.
         expect(denied.code).toBe('42501');
-        expect(denied.message).toMatch(/^permission denied for database /);
+        expect(denied.message).toMatch(/^permission denied to create temporary tables in database /);
         return;
       }
-      // Pinned path, as the authority definers and record_case_change run it: pg_temp is not listed before pg_catalog, so the real clock is used.
+      // Session path with the pin the aegis-schema definers declare (pg_catalog, aegis); the declared pins are asserted by the catalogue probe. pg_temp is not listed, so the real clock is used.
       await client.query('SET LOCAL search_path = pg_catalog, aegis');
       const pinned = (await client.query<{ t: Date }>('SELECT clock_timestamp() AS t')).rows[0]!.t;
       expect(Math.abs(Date.now() - new Date(pinned).getTime())).toBeLessThan(5 * 60 * 1000);
