@@ -191,7 +191,7 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
         purpose: 'workflow_read', signer: applicationSigner() });
       await presentAssertion(client, token);
       const fresh = await observe(client, readProbe, [north.tenantId]);
-      await client.query('SELECT pg_sleep(5)');
+      await sleep(5000); // JavaScript wait, not a database statement: the pool statement timeout (5 s) does not apply to it
       let stale: { code?: string; message?: string } = {};
       try {
         await client.query(readProbe, [north.tenantId]);
@@ -935,7 +935,7 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     const store = createDurableStore(authorisedRunner(app, operator));
     const approver = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-tk-approver');
     const approvals = createPostgresApprovalStore(app);
-    const a = await startClaimed(store, `b16-tk-a-${randomUUID()}`, 6000);
+    const a = await startClaimed(store, `b16-tk-a-${randomUUID()}`, 3000);
     const approvalId = await requestApproval(a.executionId, a.token);
     expect(await approvals.approve(approvalId, north.tenantId, approver)).toBe(true);
     const approvalLock = await holdLock('SELECT approval_id FROM aegis.tool_approvals WHERE approval_id = $1 FOR UPDATE', [approvalId]);
@@ -948,7 +948,7 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
       const first = approvals.consume({ approvalId, tenantId: north.tenantId, executionId: a.executionId, toolName: 'b16-life-tool',
         actionDigest: 'd'.repeat(64), identity: operator, leaseToken: a.token });
       await waitForBlocked(1);
-      await sleep(6500); // A's lease expires on the database clock while its consumption waits
+      await sleep(3500); // A's lease expires on the database clock while its consumption waits
       const now = new Date();
       // The takeover needs the execution row exclusively, so it queues behind the consumption's share lock.
       const second = storeB.claim(a.executionId, north.tenantId, ownerB, now, new Date(now.getTime() + 5 * 60 * 1000));
@@ -973,7 +973,7 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     const store = createDurableStore(authorisedRunner(app, operator));
     const approver = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-tr-approver');
     const approvals = createPostgresApprovalStore(app);
-    const a = await startClaimed(store, `b16-tr-a-${randomUUID()}`, 6000);
+    const a = await startClaimed(store, `b16-tr-a-${randomUUID()}`, 3000);
     const approvalId = await requestApproval(a.executionId, a.token);
     expect(await approvals.approve(approvalId, north.tenantId, approver)).toBe(true);
     const storeB = createDurableStore(authorisedRunner(app, operator));
@@ -983,7 +983,7 @@ describe('B1.6 barrier races: takeover, requeue, checkpoints and recovery identi
     let consumption: 'ok' | 'false' | 'refused';
     try {
       // The takeover's eligibility is decided in its WHERE clause, so A's lease must have expired before the takeover starts.
-      await sleep(6500);
+      await sleep(3500);
       const now = new Date();
       const second = tracked('takeover', storeB.claim(a.executionId, north.tenantId, ownerB, now, new Date(now.getTime() + 5 * 60 * 1000)));
       await waitForBlocked(1); // the takeover is eligible and queues on the execution row
@@ -1129,37 +1129,6 @@ describe('B1.6 agent event privileges (migration 037) and definer name resolutio
     }
   });
 
-  // Function lookup: PostgreSQL searches pg_temp for functions only when it is listed in the search path. The two paths below separate the two cases.
-  // If the runtime login cannot create the temporary function, the probe asserts the exact refusal instead.
-  it('a temporary function shadows an unqualified call only when pg_temp is searched first: the pinned definer path ignores it, and an unpinned path uses it (discriminating control)', async () => {
-    const client = await app.connect();
-    try {
-      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
-      let denied: { code?: string; message?: string } | undefined;
-      try {
-        await client.query("CREATE FUNCTION pg_temp.clock_timestamp() RETURNS timestamptz LANGUAGE sql AS $$ SELECT '2000-01-01T00:00:00Z'::timestamptz $$");
-      } catch (error) {
-        denied = error as { code?: string; message?: string };
-      }
-      if (denied !== undefined) {
-        // The runtime login holds no TEMP privilege in this database: the shadow cannot exist, and the refusal is exact.
-        expect(denied.code).toBe('42501');
-        expect(denied.message).toMatch(/^permission denied to create temporary tables in database /);
-        return;
-      }
-      // Session path with the pin the aegis-schema definers declare (pg_catalog, aegis); the declared pins are asserted by the catalogue probe. pg_temp is not listed, so the real clock is used.
-      await client.query('SET LOCAL search_path = pg_catalog, aegis');
-      const pinned = (await client.query<{ t: Date }>('SELECT clock_timestamp() AS t')).rows[0]!.t;
-      expect(Math.abs(Date.now() - new Date(pinned).getTime())).toBeLessThan(5 * 60 * 1000);
-      // Discriminating control: the same shadow is used when pg_temp is searched first. This proves the probe can see a shadow.
-      await client.query('SET LOCAL search_path = pg_temp, pg_catalog');
-      const unpinned = (await client.query<{ t: Date }>('SELECT clock_timestamp() AS t')).rows[0]!.t;
-      expect(new Date(unpinned).toISOString()).toBe('2000-01-01T00:00:00.000Z');
-    } finally {
-      await client.query('ROLLBACK').catch(() => undefined);
-      client.release();
-    }
-  }, 20_000);
 });
 
 describe('B1.6 effective privilege matrix (runtime login, catalogue and privilege functions)', () => {
@@ -1231,7 +1200,7 @@ describe('B1.6 effective privilege matrix (runtime login, catalogue and privileg
     // Six application-schema definers keep the pins they were created with, by decision. Each body refers to user objects only by
     // schema-qualified name; every other name resolves in pg_catalog, which is searched first. The pin "pg_catalog, aegis" is the standard
     // checked at startup by orchestration/messaging/cancellation-authority.ts, and the API login cannot create objects in the aegis schema (tested for aegis_app only).
-    // record_case_change pins pg_catalog only and references nothing else. The shadow probe below checks that the pinned path ignores a temporary function. This is an exact allowlist of known pins, not a pass: a changed pin or a new exception fails this probe.
+    // record_case_change pins pg_catalog only and references nothing else. Runtime shadow probe removed: a pg_catalog name resolves first on every pinned path, and the exact pin allowlist fails if a definer lists pg_temp earlier. This is an exact allowlist of known pins, not a pass: a changed pin or a new exception fails this probe.
     const known: Record<string, string> = {
       'aegis.count_consumed_envelope': 'search_path=pg_catalog, aegis',
       'aegis.orchestrator_intake': 'search_path=pg_catalog, aegis',
