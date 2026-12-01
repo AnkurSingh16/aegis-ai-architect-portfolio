@@ -206,8 +206,9 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
     expect(await genuineNorthReadCount()).toBeGreaterThanOrEqual(1);
   });
 
-  it('incorrect tenant: a valid south assertion gets no north grant, so the north rows are hidden (zero rows); positive control reads', async () => {
-    const attempt = await attackAs((client) => validToken(client, operator, south.tenantId, 'workflow_read'), readProbe, [north.tenantId]);
+  it('incorrect tenant: a genuine south member, with a valid south assertion, cannot read north rows (zero rows); positive control reads', async () => {
+    // The outsider is a member of the south tenant only, so the north rows are hidden by tenant scoping, not by a missing membership.
+    const attempt = await attackAs((client) => validToken(client, outsider, south.tenantId, 'workflow_read'), readProbe, [north.tenantId]);
     expect(attempt).toEqual({ rows: 0 });
     expect(await genuineNorthReadCount()).toBeGreaterThanOrEqual(1);
   });
@@ -242,8 +243,9 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
     expect(await genuineNorthReadCount()).toBeGreaterThanOrEqual(1);
   });
 
-  it('connection replay: an assertion minted on one backend is refused by the verifier on another (transaction and backend binding)', async () => {
-    // The transaction binding also differs between the two transactions, so this probe does not isolate the backend binding alone.
+  it('connection replay: an assertion minted on one backend and transaction is refused on another (the transaction binding is what refuses it; the backend binding is not isolated)', async () => {
+    // The transaction id also differs between the two transactions, so this probe cannot isolate the backend (pid) check on its own. Isolating it
+    // would need the same transaction id on two backends, which the database does not allow. The backend check is therefore not independently tested.
     const first = await app.connect();
     let token = '';
     try {
@@ -1615,7 +1617,7 @@ describe('B1.6 direct calls to the verifier and the grant function, and starter 
     const { executionId } = await store.createExecution(north.tenantId, `b16-lease-${randomUUID()}`, 3, 'b16-lease');
     const owner = `b16-lease-owner-${randomUUID()}`;
     const now = new Date();
-    expect(await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 1500))).not.toBeNull();
+    expect(await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 8000))).not.toBeNull();
     const token = store.leaseCapability(executionId, owner);
     expect(typeof token).toBe('string');
     const clearSql = 'UPDATE aegis.workflow_executions SET lease_owner = NULL, lease_expires_at = NULL WHERE execution_id = $1';
@@ -1632,7 +1634,7 @@ describe('B1.6 direct calls to the verifier and the grant function, and starter 
 
     // Expired lease: the starter's clear is accepted without a capability. This write must commit, because the stored-state check that follows
     // reads the row after it (rawAttempt always rolls back).
-    await sleep(2000);
+    await sleep(9000);
     const committing = await app.connect();
     try {
       await committing.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
@@ -1647,7 +1649,8 @@ describe('B1.6 direct calls to the verifier and the grant function, and starter 
       committing.release();
     }
     expect(await executionRow(executionId)).toMatchObject({ lease_owner: null, state: 'pending' });
-    // The old capability has no authority after the clear: a running transition needs a valid lease.
+    // The old capability has no authority after the clear. This refusal comes from the lease state, not from the token: the holder is no longer
+    // valid, so the guard refuses the running transition whatever token is presented.
     const stale = await rawAttempt(operator, 'workflow_drive', token!,
       "UPDATE aegis.workflow_executions SET state = 'running', attempts = attempts + 1, version = version + 1 WHERE execution_id = $1", [executionId]);
     expect(stale.code).toBe('42501');
