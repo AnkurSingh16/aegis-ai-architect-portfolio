@@ -113,63 +113,78 @@ describe('B1.6 positive controls (production paths)', () => {
   });
 });
 
-/** Same-shape positive control for the credential probes: a genuine assertion for the north tenant reads its rows in a fresh session. */
-async function genuineReadAllowed(): Promise<void> {
-  const outcome = await rawTxn(app, async (client) => {
-    await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_read'));
-    return observe(client, readProbe, [north.tenantId]);
-  });
-  expect(outcome.outcome).toBe('allowed');
+/**
+ * One statement on the runtime login, in a transaction that always rolls back. The assertion is minted inside that transaction, so it is
+ * bound to the transaction and backend the way a genuine request is. A refusal is returned with its SQLSTATE and message; any other error fails.
+ */
+type Attempt = { rows: number; code?: string; message?: string };
+async function attackAs(mint: (client: PoolClient) => Promise<string>, sql: string, params: unknown[] = []): Promise<Attempt> {
+  const client = await app.connect();
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+    await presentAssertion(client, await mint(client));
+    try {
+      const result = await client.query(sql, params);
+      return { rows: result.rowCount ?? 0 };
+    } catch (error) {
+      const e = error as { code?: string; message?: string };
+      if (e.code === '42501' || e.code === 'P0001' || e.code === '23514') return { rows: 0, code: e.code, message: e.message };
+      throw error;
+    }
+  } finally {
+    await client.query('ROLLBACK').catch(() => undefined);
+    client.release();
+  }
 }
 
-describe('B1.6 credential and assertion attacks (runtime login, separate sessions)', () => {
-  it('no assertion, raw tenant setting only: the database hides every row', async () => {
+/** Same-shape positive control: the genuine assertion for the north tenant reads its rows through the same statement. */
+async function genuineNorthReadCount(): Promise<number> {
+  const attempt = await attackAs((client) => validToken(client, operator, north.tenantId, 'workflow_read'), readProbe, [north.tenantId]);
+  expect(attempt.code).toBeUndefined();
+  return attempt.rows;
+}
+
+/** The refusal raised by the verifier or by a definer that requires a verified grant; asserted exactly by SQLSTATE and message. */
+const assertionRefused = /authority assertion refused/;
+
+describe('B1.6 credential and assertion attacks (runtime login, separate sessions, exact refusals)', () => {
+  it('no assertion, raw tenant setting only: no grant, so the row policy hides every row (zero rows)', async () => {
     const outcome = await rawTxn(app, async (client) => {
       await client.query("SELECT set_config('aegis.tenant_id', $1, true)", [north.tenantId]);
       return observe(client, readProbe, [north.tenantId]);
     });
     expect(outcome.outcome).toBe('zero_rows');
     expect(await adminCount(`SELECT 1 FROM ${probeTable} WHERE tenant_id = '${north.tenantId}'`)).toBeGreaterThanOrEqual(1);
+    expect(await genuineNorthReadCount()).toBeGreaterThanOrEqual(1);
   });
 
-  it('forged MAC (wrong key bytes under the real key id): not allowed, positive control allowed', async () => {
+  it('forged MAC (wrong key bytes under the real key id): the verifier refuses with the assertion-refused message; positive control reads', async () => {
     const forgedSigner = { keyId: APP_KEY_ID, key: randomBytes(32), audience: TEST_AUDIENCE };
-    const forged = await rawTxn(app, async (client) => {
-      const token = await assertionForTest(client, { identity: operator, tenantId: north.tenantId, purpose: 'workflow_read', signer: forgedSigner });
-      await presentAssertion(client, token);
-      return observe(client, readProbe, [north.tenantId]);
-    });
-    expect(forged.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
-    const genuine = await rawTxn(app, async (client) => {
-      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_read'));
-      return observe(client, readProbe, [north.tenantId]);
-    });
-    expect(genuine.outcome).toBe('allowed');
+    const forged = await attackAs((client) => assertionForTest(client, { identity: operator, tenantId: north.tenantId, purpose: 'workflow_read',
+      signer: forgedSigner }), readProbe, [north.tenantId]);
+    expect(forged.code).toBe('42501');
+    expect(forged.message).toMatch(assertionRefused);
+    expect(await genuineNorthReadCount()).toBeGreaterThanOrEqual(1);
   });
 
-  it('unknown key id: not allowed', async () => {
-    const outcome = await rawTxn(app, async (client) => {
-      const token = await assertionForTest(client, { identity: operator, tenantId: north.tenantId, purpose: 'workflow_read',
-        signer: { keyId: 'no-such-key', key: randomBytes(32), audience: TEST_AUDIENCE } });
-      await presentAssertion(client, token);
-      return observe(client, readProbe, [north.tenantId]);
-    });
-    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
+  it('unknown key id: the verifier refuses with the assertion-refused message; positive control reads', async () => {
+    const attempt = await attackAs((client) => assertionForTest(client, { identity: operator, tenantId: north.tenantId, purpose: 'workflow_read',
+      signer: { keyId: 'no-such-key', key: randomBytes(32), audience: TEST_AUDIENCE } }), readProbe, [north.tenantId]);
+    expect(attempt.code).toBe('42501');
+    expect(attempt.message).toMatch(assertionRefused);
+    expect(await genuineNorthReadCount()).toBeGreaterThanOrEqual(1);
   });
 
-  it('incorrect audience: not allowed', async () => {
-    const outcome = await rawTxn(app, async (client) => {
-      const token = await assertionForTest(client, { identity: operator, tenantId: north.tenantId, purpose: 'workflow_read',
-        signer: { ...applicationSigner(), audience: 'some-other-audience' } });
-      await presentAssertion(client, token);
-      return observe(client, readProbe, [north.tenantId]);
-    });
-    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
+  it('incorrect audience: the verifier refuses with the assertion-refused message; positive control reads', async () => {
+    const attempt = await attackAs((client) => assertionForTest(client, { identity: operator, tenantId: north.tenantId, purpose: 'workflow_read',
+      signer: { ...applicationSigner(), audience: 'some-other-audience' } }), readProbe, [north.tenantId]);
+    expect(attempt.code).toBe('42501');
+    expect(attempt.message).toMatch(assertionRefused);
+    expect(await genuineNorthReadCount()).toBeGreaterThanOrEqual(1);
   });
 
-  it('expired assertion: valid when issued, refused after the database wall clock passes its expiry', async () => {
-    // The signer refuses to construct an already-expired token, so the token is issued valid for two seconds and allowed to expire on the
-    // database clock inside the same transaction. The database, not the application, must refuse it.
+  it('expired assertion: valid when issued, refused by the verifier after the database clock passes its expiry; positive control reads', async () => {
+    // The token is valid for two seconds and is presented in the same transaction; the database clock, not the application, refuses it.
     const outcome = await rawTxn(app, async (client) => {
       const now = Number((await client.query<{ n: string }>('SELECT floor(extract(epoch FROM clock_timestamp()))::bigint::text AS n')).rows[0]!.n);
       const token = await assertionForTest(client, { identity: { ...operator, expiresAt: now + 2 }, tenantId: north.tenantId,
@@ -177,79 +192,80 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
       await presentAssertion(client, token);
       const fresh = await observe(client, readProbe, [north.tenantId]);
       await client.query('SELECT pg_sleep(3)');
-      const stale = await observe(client, readProbe, [north.tenantId]);
-      return { fresh: fresh.outcome, stale: stale.outcome };
+      let stale: { code?: string; message?: string } = {};
+      try {
+        await client.query(readProbe, [north.tenantId]);
+      } catch (error) {
+        stale = error as { code?: string; message?: string };
+      }
+      return { fresh: fresh.outcome, staleCode: stale.code, staleMessage: stale.message };
     });
     expect(outcome.fresh).toBe('allowed');
-    expect(outcome.stale).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
+    expect(outcome.staleCode).toBe('42501');
+    expect(outcome.staleMessage).toMatch(assertionRefused);
+    expect(await genuineNorthReadCount()).toBeGreaterThanOrEqual(1);
   });
 
-  it('incorrect tenant: an assertion for the south tenant cannot read north rows', async () => {
-    const outcome = await rawTxn(app, async (client) => {
-      await presentAssertion(client, await validToken(client, operator, south.tenantId, 'workflow_read'));
-      return observe(client, readProbe, [north.tenantId]);
-    });
-    expect(outcome.outcome).toBe('zero_rows');
+  it('incorrect tenant: a valid south assertion gets no north grant, so the north rows are hidden (zero rows); positive control reads', async () => {
+    const attempt = await attackAs((client) => validToken(client, operator, south.tenantId, 'workflow_read'), readProbe, [north.tenantId]);
+    expect(attempt).toEqual({ rows: 0 });
+    expect(await genuineNorthReadCount()).toBeGreaterThanOrEqual(1);
   });
 
-  it('incorrect issuer, same subject: a different principal, sees nothing', async () => {
+  it('incorrect issuer, same subject: a different principal has no membership, so no grant and zero rows; positive control reads', async () => {
     const otherIssuer: VerifiedIdentity = { ...operator, issuer: 'https://unrelated-issuer.synthetic.example/' };
-    const outcome = await rawTxn(app, async (client) => {
-      await presentAssertion(client, await validToken(client, otherIssuer, north.tenantId, 'workflow_read'));
-      return observe(client, readProbe, [north.tenantId]);
-    });
-    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
+    const attempt = await attackAs((client) => validToken(client, otherIssuer, north.tenantId, 'workflow_read'), readProbe, [north.tenantId]);
+    expect(attempt).toEqual({ rows: 0 });
+    expect(await genuineNorthReadCount()).toBeGreaterThanOrEqual(1);
   });
 
-  it('wrong purpose: a case_read assertion cannot create an execution (workflow_start)', async () => {
+  it('wrong purpose: a case_read assertion is refused by the create-execution definer with the assertion-refused message; no execution is created', async () => {
     const before = await adminCount(`SELECT 1 FROM aegis.workflow_executions WHERE tenant_id = '${north.tenantId}'`);
-    const outcome = await rawTxn(app, async (client) => {
-      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'case_read'));
-      return observe(client, 'SELECT r_execution_id FROM aegis_authority.workflow_create_execution($1, $2, $3)',
-        [`b16-wrong-${randomUUID()}`, 3, 'b16']);
-    });
-    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
+    const attempt = await attackAs((client) => validToken(client, operator, north.tenantId, 'case_read'),
+      'SELECT r_execution_id FROM aegis_authority.workflow_create_execution($1, $2, $3)', [`b16-wrong-${randomUUID()}`, 3, 'b16']);
+    expect(attempt.code).toBe('42501');
+    expect(attempt.message).toMatch(assertionRefused);
     expect(await adminCount(`SELECT 1 FROM aegis.workflow_executions WHERE tenant_id = '${north.tenantId}'`)).toBe(before);
+    expect(await attackAs((client) => validToken(client, operator, north.tenantId, 'workflow_start'),
+      'SELECT r_execution_id FROM aegis_authority.workflow_create_execution($1, $2, $3)', [`b16-right-${randomUUID()}`, 3, 'b16'])).toMatchObject({ rows: 1 });
   });
 
-  it('transaction replay: an assertion from a finished transaction is refused in a new transaction', async () => {
+  it('transaction replay: an assertion from a finished transaction is refused by the verifier (transaction binding)', async () => {
     let replayed = '';
-    await rawTxn(app, async (client) => {
+    await attackAs(async (client) => {
       replayed = await validToken(client, operator, north.tenantId, 'workflow_read');
-    });
-    const outcome = await rawTxn(app, async (client) => {
-      await presentAssertion(client, replayed);
-      return observe(client, readProbe, [north.tenantId]);
-    });
-    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
+      return replayed;
+    }, 'SELECT 1');
+    const attempt = await attackAs(async () => replayed, readProbe, [north.tenantId]);
+    expect(attempt.code).toBe('42501');
+    expect(attempt.message).toMatch(assertionRefused);
+    expect(await genuineNorthReadCount()).toBeGreaterThanOrEqual(1);
   });
 
-  it('connection replay: an assertion bound to one backend is refused on another backend', async () => {
+  it('connection replay: an assertion minted on one backend is refused by the verifier on another (transaction and backend binding)', async () => {
+    // The transaction binding also differs between the two transactions, so this probe does not isolate the backend binding alone.
     const first = await app.connect();
-    const second = await app.connect();
+    let token = '';
     try {
       await first.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
-      const token = await validToken(first, operator, north.tenantId, 'workflow_read');
+      token = await validToken(first, operator, north.tenantId, 'workflow_read');
       await first.query('ROLLBACK');
-      await second.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
-      await presentAssertion(second, token);
-      const outcome = await observe(second, readProbe, [north.tenantId]);
-      expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
-      await second.query('ROLLBACK');
     } finally {
       first.release();
-      second.release();
     }
+    const attempt = await attackAs(async () => token, readProbe, [north.tenantId]);
+    expect(attempt.code).toBe('42501');
+    expect(attempt.message).toMatch(assertionRefused);
+    expect(await genuineNorthReadCount()).toBeGreaterThanOrEqual(1);
   });
 
-  it('session-pool contamination: the assertion does not survive to the next checkout of the same pool', async () => {
-    // Use a one-connection pool so that the second checkout is provably the same physical backend.
+  it('session-pool contamination: the assertion does not survive to the next checkout of the same one-connection pool', async () => {
+    // Compare a boolean, never the value: a failing assertion must not print a live assertion in its diff.
     const single = createDatabasePool(runtimeUrl!, 1);
     try {
       await withBoundTransaction(single, operator, north.tenantId, 'workflow_read', async (client) => {
         await client.query('SELECT 1');
       });
-      // Compare a boolean, never the value: a failing assertion must not print a live assertion in its diff.
       const cleared = await rawTxn(single, async (client) => {
         const r = await client.query<{ v: string | null }>("SELECT NULLIF(current_setting('aegis.assertion', true), '') AS v");
         return r.rows[0]!.v === null;
@@ -260,28 +276,29 @@ describe('B1.6 credential and assertion attacks (runtime login, separate session
     }
   });
 
-  it('membership revocation between transactions: the next bound read is refused', async () => {
+  it('membership revocation: after revocation the bound grant is empty, so the same statement with a valid assertion matches zero rows; before revocation it reads', async () => {
     const revocable = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-revocable');
-    const before = await withBoundTransaction(app, revocable, north.tenantId, 'workflow_read', async (client) =>
-      (await client.query(readProbe, [north.tenantId])).rowCount ?? 0);
-    expect(before).toBeGreaterThanOrEqual(1);
+    const before = await attackAs((client) => validToken(client, revocable, north.tenantId, 'workflow_read'), readProbe, [north.tenantId]);
+    expect(before.rows).toBeGreaterThanOrEqual(1);
     await revokeWorkflowMember(admin, revocable, north.tenantId);
-    // After revocation the bound grant is empty, so the read is either refused by the database or sees no rows.
-    // Only a database refusal (permission or guard) or an empty result is acceptable. Any other error fails the test.
-    const after = await withBoundTransaction(app, revocable, north.tenantId, 'workflow_read', async (client) =>
-      (await client.query(readProbe, [north.tenantId])).rowCount ?? 0).catch((error: { code?: string }) => {
-        if (error.code === '42501' || error.code === 'P0001') return 0;
-        throw error;
-      });
-    expect(after).toBe(0);
+    const after = await attackAs((client) => validToken(client, revocable, north.tenantId, 'workflow_read'), readProbe, [north.tenantId]);
+    expect(after).toEqual({ rows: 0 });
   });
 
-  it('gateway login with an application assertion: not allowed to read workflow rows', async () => {
+  it('gateway login with an application assertion: the gateway role has no table privilege on workflow executions (privilege denial); positive control reads on the application login', async () => {
     const outcome = await rawTxn(gateway, async (client) => {
       await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_read'));
-      return observe(client, readProbe, [north.tenantId]);
+      try {
+        await client.query(readProbe, [north.tenantId]);
+        return { code: undefined as string | undefined, message: undefined as string | undefined };
+      } catch (error) {
+        const e = error as { code?: string; message?: string };
+        return { code: e.code, message: e.message };
+      }
     });
-    expect(outcome.outcome).toMatch(/^(zero_rows|denied_permission|refused_guard)$/); await genuineReadAllowed();
+    expect(outcome.code).toBe('42501');
+    expect(outcome.message).toMatch(/permission denied for table workflow_executions/);
+    expect(await genuineNorthReadCount()).toBeGreaterThanOrEqual(1);
   });
 });
 
@@ -1540,4 +1557,90 @@ describe('B1.6 definer reachability and agent-event sequences (catalogue, explic
     expect(rows).toHaveLength(3);
     for (const row of rows) expect(row).toMatchObject({ app_usage: false, app_select: false, app_update: false, orch_usage: true });
   });
+});
+
+describe('B1.6 direct calls to the verifier and the grant function, and starter lease clearing (runtime login)', () => {
+  it('verify_assertion: a valid assertion returns exactly its own tenant and purpose; garbage is refused with the assertion-refused message', async () => {
+    const client = await app.connect();
+    try {
+      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      const token = await validToken(client, operator, north.tenantId, 'workflow_read');
+      const verified = await client.query<{ purpose: string; tenant_id: string }>(
+        'SELECT purpose, tenant_id FROM aegis_authority.verify_assertion($1)', [token]);
+      expect(verified.rows).toEqual([{ purpose: 'workflow_read', tenant_id: north.tenantId }]);
+      await client.query('ROLLBACK');
+    } finally {
+      client.release();
+    }
+    const garbage = await rawAttempt(operator, 'workflow_read', null, "SELECT purpose FROM aegis_authority.verify_assertion('not.a.token')");
+    expect(garbage.code).toBe('42501');
+    expect(garbage.message).toMatch(assertionRefused);
+  });
+
+  it('bound_grant: no assertion gives no grant; a valid assertion gives only its own purpose; a grant for another purpose is empty; an unknown purpose is refused', async () => {
+    const client = await app.connect();
+    try {
+      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      const none = await client.query('SELECT tenant_id FROM aegis_authority.bound_grant($1)', ['workflow_read']);
+      expect(none.rowCount).toBe(0);
+      await presentAssertion(client, await validToken(client, operator, north.tenantId, 'workflow_read'));
+      const own = await client.query<{ tenant_id: string; purpose: string }>('SELECT tenant_id, purpose FROM aegis_authority.bound_grant($1)', ['workflow_read']);
+      expect(own.rows).toEqual([{ tenant_id: north.tenantId, purpose: 'workflow_read' }]);
+      const other = await client.query('SELECT tenant_id FROM aegis_authority.bound_grant($1)', ['workflow_start']);
+      expect(other.rowCount).toBe(0);
+      await client.query('ROLLBACK');
+    } finally {
+      client.release();
+    }
+    const unknown = await rawAttempt(operator, 'workflow_read', null, "SELECT tenant_id FROM aegis_authority.bound_grant('no_such_purpose')");
+    expect(unknown.code).toBe('42501');
+    expect(unknown.message).toMatch(assertionRefused);
+  });
+
+  it('effective EXECUTE: the runtime login and the gateway login hold exactly the grants the migrations give them; PUBLIC holds neither', async () => {
+    const grants = await admin.query<{ fn: string; app: boolean; gateway: boolean; pub: boolean }>(
+      `SELECT f AS fn, has_function_privilege('aegis_app', f, 'EXECUTE') AS app,
+              has_function_privilege('aegis_gateway', f, 'EXECUTE') AS gateway,
+              has_function_privilege('public', f, 'EXECUTE') AS pub
+         FROM unnest(ARRAY['aegis_authority.verify_assertion(text)', 'aegis_authority.bound_grant(text)']) AS f ORDER BY 1`);
+    expect(grants.rows).toEqual([
+      { fn: 'aegis_authority.bound_grant(text)', app: true, gateway: true, pub: false },
+      { fn: 'aegis_authority.verify_assertion(text)', app: true, gateway: false, pub: false },
+    ]);
+  });
+
+  it('starter lease clearing: a live lease cannot be cleared without the holder capability; after expiry the starter clears it, the old capability gets no authority, and a new claim succeeds', async () => {
+    const store = createDurableStore(authorisedRunner(app, operator));
+    const other = await provisionWorkflowMember(admin, north.tenantId, 'operator', 'b16-lease-other-member');
+    const { executionId } = await store.createExecution(north.tenantId, `b16-lease-${randomUUID()}`, 3, 'b16-lease');
+    const owner = `b16-lease-owner-${randomUUID()}`;
+    const now = new Date();
+    expect(await store.claim(executionId, north.tenantId, owner, now, new Date(now.getTime() + 1500))).not.toBeNull();
+    const token = store.leaseCapability(executionId, owner);
+    expect(typeof token).toBe('string');
+    const clearSql = 'UPDATE aegis.workflow_executions SET lease_owner = NULL, lease_expires_at = NULL WHERE execution_id = $1';
+
+    // Live lease: the starter cannot clear it without presenting the holder capability.
+    const live = await rawAttempt(operator, 'workflow_drive', null, clearSql, [executionId]);
+    expect(live.code).toBe('42501');
+    expect(live.message).toMatch(/workflow lease holder is not asserted/);
+    // A different member cannot clear a lease at all: the starter gate refuses it.
+    const notStarter = await rawAttempt(other, 'workflow_drive', null, clearSql, [executionId]);
+    expect(notStarter.code).toBe('42501');
+    expect(notStarter.message).toMatch(/workflow authority refused/);
+    expect((await executionRow(executionId)).lease_owner).toBe(owner);
+
+    // Expired lease: the starter's clear is accepted without a capability, and it changes no state.
+    await sleep(2000);
+    expect(await rawAttempt(operator, 'workflow_drive', null, clearSql, [executionId])).toEqual({ rows: 1 });
+    expect(await executionRow(executionId)).toMatchObject({ lease_owner: null, state: 'pending' });
+    // The old capability has no authority after the clear: a running transition needs a valid lease.
+    const stale = await rawAttempt(operator, 'workflow_drive', token!,
+      "UPDATE aegis.workflow_executions SET state = 'running', attempts = attempts + 1, version = version + 1 WHERE execution_id = $1", [executionId]);
+    expect(stale.code).toBe('42501');
+    expect(stale.message).toMatch(/workflow attempt requires a valid lease/);
+    // A new claim by another owner succeeds through the capability path.
+    const successor = `b16-lease-successor-${randomUUID()}`;
+    expect(await store.claim(executionId, north.tenantId, successor, new Date(), new Date(Date.now() + 60_000))).not.toBeNull();
+  }, 30_000);
 });
