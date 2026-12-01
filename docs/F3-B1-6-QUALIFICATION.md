@@ -10,7 +10,9 @@ This document records only what has been run in CI on an exact head. Items marke
 | --- | --- |
 | Qualified B1.5 implementation | `cadec797d98d1d70af4e5ef5363aa262c9ee11b7` (run 46359804680, job 141652170755, success) |
 | B1.5 documentation | `f603208ed273641d149340836765419a1df5ddfa` (run 46360436880, success) |
-| Latest exact-head B1.6 implementation evidence | `58b4ca5f5dd62e08872f86cf532b034dddf67560` (run 46555367620, success) |
+| Latest exact-head B1.6 implementation evidence | `7a06b3ec656d7a1d45607dc35fcdd13f9f0d8bad` (run 46659572378, success; see the current-head section) |
+| Previous qualified head | `feb05e93f9d6cd2bf4e80e226e990625188a71a1` (run 46651187804, success) |
+| Earlier exact-head B1.6 implementation evidence | `58b4ca5f5dd62e08872f86cf532b034dddf67560` (run 46555367620, success; historical) |
 | PostgreSQL step at `58b4ca5` | 623 passed, 11 skipped (the original environment-gated skips), 0 failed (raw log, PostgreSQL `Tests` line) |
 | Adversarial file at `58b4ca5` | `apps/api/src/auth/authority-adversarial.integration.test.ts`: 82 tests, all passing |
 | API unit and web at `58b4ca5` | API 122 files and 1,187 tests passed; web 6 files and 75 tests passed |
@@ -19,6 +21,69 @@ This document records only what has been run in CI on an exact head. Items marke
 | Final review scope | read-only `aegis-security-reviewer` runs: (a) the whole diff `cadec797..049569d` (completed); (b) the test-only changes `049569d..9bcc787` (completed, see the review section); (c) the fixes at `58b4ca5` are test-only and are NOT yet re-reviewed. The final review is therefore not complete |
 | Build, whitespace, Terraform at `049569d` | `npm run build` ran; `git diff --check` passed; `terraform validate` reported "Success! The configuration is valid."; the coverage step is part of the passing job |
 | Documentation head | `df464ff` (run 46470912195, success) |
+
+## Current exact head: `7a06b3e` (CI evidence; B1.6 and F3 remain OPEN)
+
+Evidence for this head:
+- PR #84 head `7a06b3ec656d7a1d45607dc35fcdd13f9f0d8bad` (draft, open, unmerged). Implementation commit `7a06b3e`.
+- CI run `46659572378`, verify job `142685146170`: conclusion **success**, every step passed. Raw job log read for this head: PostgreSQL integration `Tests` 625 passed, 11 skipped, 636 total; `authority-adversarial.integration.test.ts` 84 tests passed; API unit 1,187 passed; web 75 passed.
+- Heads that are not evidence: `1e03895` (run `46655451745`, failure: the queued expired decision expected `false`; the database raised 42501 `tool approval cannot be decided`, fixed in `7a06b3e`); `11b9442` (run `46648938009`, failure: statement timeout, lock-wait windows and a wrong shadow-probe premise, fixed in `feb05e9`); `09a5ca2` (run `46648553498`, superseded).
+- Previous qualified head: `feb05e9` (run `46651187804`, success; PostgreSQL 625 passed, 11 skipped, 636 total from its raw log).
+
+Counts (stated exactly):
+- `7a06b3e` (run `46659572378`, verify job `142685146170`): 625 passed, 11 skipped, 636 total. Raw log read for this record.
+- `642f771` (run `46645909960`, verify job `142636957084`): 626 passed, 11 skipped, 637 total. Raw log retrieved by the owner; not independently re-read here. The one-test difference from `7a06b3e` is the runtime shadow probe, removed in `feb05e9`.
+- `58b4ca5` (run `46555367620`): 623 passed, 11 skipped, adversarial 82. Historical; superseded by the counts above.
+
+Independent reviews (read-only `aegis-security-reviewer` subagents; no test was run by any reviewer; these are not the author's self-review):
+
+| Review | Scope | Result |
+| --- | --- | --- |
+| `af88fe2d` | `feb05e9` changed probes and migrations 033, 034, 035, 036 | No defect. Findings: the expiry probe is guaranteed to refuse once the clock passes; the takeover probe has a 500 ms margin (timing risk, fails rather than passes); a queued consumption returns exactly false; the decision-versus-expiry race assertion was weak (could pass without queuing; fixed in `1e03895`, which adds database-clock checks); the classifier accepted several classes (fixed in `1e03895`); the outsider refusal is the exact `approval authority refused` (migration 035); the shadow probe is removed, leaving the pin allowlist as the protection. |
+| `a76a1e1b` | `feb05e9..7a06b3e`: the exact race classifier, the decision-versus-expiry race, the request-versus-cancel race and the takeover race | No defect. Confirmed from migrations: `tool approval cannot be decided` (SQLSTATE 42501) is raised by the `tool_approval_transition` trigger (`034`, around lines 240–243) for a pending approval whose `expires_at` has passed; `approval_decide` (`036`) returns false when no row is updated; `approval_consume` (`035`) returns false when `approval_lease_live` is false or no row matches; the two-consumer race gives `[false, ok]` after sorting. Informational: the 3000 ms expiry window must cover setup, which is a timing risk that fails loudly. The trigger-versus-WHERE evaluation order under a lock wait is plausible from the code and is confirmed only by a CI run. |
+
+Author disposition of the review findings, in order:
+
+| # | Finding | Disposition |
+| --- | --- | --- |
+| 1 | Live-lease wrong token not probed (`a9352e2d` at `58b4ca5`) | Fixed in `642f771`: a live-lease probe with a genuine-capability control (`workflow lease holder is not asserted`). |
+| 2 | Refusal helpers accepted several classes | Fixed: `refusedAs` requires SQLSTATE 42501 and the message; `refusedOrFalse` requires boolean false (`642f771`, `11b9442`). |
+| 3 | Rolled-back "unchanged" checks cannot detect a persisted write | Partly resolved: refusals are asserted by exact SQLSTATE and message, which is the discriminator. Stored-state checks read committed rows through the administrator connection. A "rows unchanged" check after a rolled-back refused statement is not treated as proof of no write. |
+| 4 | Shadow-function probe could not fail (`a9352e2d`, `a5f2aa35`) | Fixed by removal in `feb05e9`. CI at `11b9442` showed the premise was wrong: a temporary `clock_timestamp` was created and not used (the runtime login holds TEMP). The protection is the exact pin allowlist in the catalogue probe. A runtime shadow behaviour is not demonstrated. |
+| 5 | Outsider consumption expected `false` but the database raises `approval authority refused` (`a5f2aa35`, High) | Fixed in `11b9442`: asserts the exact refusal. |
+| 6 | Statement timeout cancelled a `pg_sleep(5)` and a 6.5 s lock wait (`57014`) | Fixed in `feb05e9`: the expiry wait is a JavaScript sleep; queued-lock tests use a 3 s lease and a 3.5 s wait. |
+| 7 | Lease windows | Accepted residual: a very slow runner may refuse a lease check (fails, not a false pass). |
+| 8 | Credential-matrix assertion attacks accepted several classes | Fixed: each assertion-attack probe asserts SQLSTATE 42501 and the anchored message `^authority assertion refused$`; the other guard refusals assert their exact messages; zero-row outcomes are `{rows: 0}`. |
+| 9 | Race classifier accepted 42501, P0001 and 40001 as one class | Fixed in `1e03895` and `7a06b3e`: `classifyRace` returns exact outcomes (`ok`, `false`, or 42501 with its message); other errors are rethrown. |
+| 10 | Queued expired decision expected `false`; database raised 42501 `tool approval cannot be decided` (CI `1e03895`) | Fixed in `7a06b3e`: asserts the exact trigger refusal; the database-clock checks (live when queued, expired when released) and the stored state (approval pending) are kept. |
+| 11 | Direct calls to `verify_assertion` and `bound_grant` | Present since `9bcc787`; passing at `7a06b3e`. |
+| 12 | Column guards for `next_attempt_at`, `last_error_class`, `cancel_requested` and `cancel_reason` | Added in `642f771`; passing at `7a06b3e`. |
+| 13 | Timing: 3000 ms expiry window covers setup and the first database-clock check | Accepted residual; fails loudly on a slow runner. |
+| 14 | Lock-ordering detail: the trigger refusal depends on the row lock wait before the clock is evaluated | Accepted; confirmed by the CI run `46659572378` for this head. |
+
+Trigger-driven walk, against the tests that run at `7a06b3e`:
+
+| Definer or trigger | Test (file) | What it asserts |
+| --- | --- | --- |
+| `take_rate_token` (rate limit) | `postgres-rate-limiter.integration.test.ts`: "spends exactly the burst when many workers race for it at once"; "refills from the database clock, so a denied caller succeeds after enough time"; "ignores a caller-supplied time"; "isolates tenants"; "refuses a bucket key the administrator has not registered, and creates no row for it"; "keeps buckets apart across tenants, and the runtime role cannot read or write the table at all" | Exact burst under concurrency; database-clock refill; tenant isolation; unregistered bucket refused; no runtime table privilege (11 tests in the file). |
+| `store_chunk_embedding` and `embeddable_chunk` (embedding) | `documents.integration.test.ts`: "refuses to store an embedding for a chunk that belongs to another tenant" (rejects with SQLSTATE 42501); "stores embeddings for the caller's own chunks through the application role" (stored count 1). `storage.integration.test.ts`: "accepts the least-privilege runtime role and refuses each elevated embedding privilege" | Cross-tenant store refused with 42501 (exact code); the same tenant's store succeeds (positive control); direct column insert, `embeddable_chunk` EXECUTE and PUBLIC EXECUTE on `store_chunk_embedding` are each refused by the runtime role check. |
+| `gateway_execution_created` (gateway creation) | `authority-corrections.integration.test.ts`, S1: "gateway execution creation: the database enforces the investigation contract" | Creation through the gateway login under the investigation contract (three tests). |
+| `gateway_cancel_event` and `gateway_cancel_guard` (gateway events) | `authority-corrections.integration.test.ts`, S2: "gateway events are written by the database on the actual state transition"; the gateway cannot write any execution event directly; the cancellation test (around line 172) records exactly one `cancel_requested` event | A second cancellation returns zero rows (`rowCount` 0) and writes no event; exactly one event for the real transition. |
+| `record_case_change` (audit trigger) | `bound-authority.integration.test.ts`: "a properly signed SOUTH fixture operation creates and reads a SOUTH case, and the audit row is recorded for the same tenant" | The audit table holds exactly `[{tenant_id: south, action: 'case.created'}]` for the case. |
+
+Criterion status for the walk: each definer and trigger in the table is exercised at `7a06b3e` by a named test that asserts the behaviour above. Not claimed: a per-branch proof for every trigger and every guard line; the walk is exhaustive over the 25 head definers, but the earlier-phase tests are not rewritten as B1.6 probes.
+
+Race classifier outcomes (exact, `7a06b3e`): two consumers, `[false, ok]` after sorting; decision after expiry while queued, exactly 42501 `tool approval cannot be decided`, with the approval still pending and unconsumed; request racing a cancellation, either `ok` (then exactly one approval) or the exact live-attempt refusal (then none); takeover queued behind a consumption, consumption `ok` once; consumption after a takeover, exactly `false`.
+
+Database-clock order in the expiry race: the approval is live on the database clock when the decision queues (`adminFlag`, `expires_at > clock_timestamp()`) and expired when the lock is released (`expires_at <= clock_timestamp()`), with a 3000 ms expiry and a 3500 ms wait. The wait is a JavaScript sleep under the administrator connection, below the 5 s pool statement timeout.
+
+Residual limitations (kept explicit, not closed):
+- Connection-replay backend (pid) check is not isolated. Two sessions with the same transaction id are not possible in one database, so the pid binding cannot be tested alone; the probe refuses by the transaction binding.
+- Verifier branches share one refusal string, `authority assertion refused`. The probes distinguish the attacks by their same-shape positive controls and by changing one variable at a time; they cannot show which verifier branch refused.
+- Timing windows may limit slow runners: the 3000 ms lease in the takeover test, the 3000 ms expiry in the decision race and the 5 s pool statement timeout. A slow runner fails these tests; none passes falsely.
+- Deployed role attributes are unobserved. CI establishes the CI roles only: `aegis_app` has no superuser or BYPASSRLS; `aegis_ci_admin` is superuser and BYPASSRLS and owns the `aegis` definers. The attributes of any deployed role are not shown by this evidence.
+
+B1.6 status: **OPEN**. The technical criteria in this record are demonstrated at `7a06b3e`, but the residual F3 scope above (deployed role attributes in particular) is not demonstrated, and F3 cannot close on CI evidence alone. F2, F4 and F7 have not started. T2 remains separately scoped.
 
 Exact-head runs at B1.6 (none of the failed ones is evidence):
 
@@ -74,7 +139,7 @@ Columns: owner and search_path are from the head catalogue. "Runtime EXEC" is th
 | `aegis.orchestrator_due_cancellations(integer)` | aegis_ci_admin | pg_catalog, aegis (kept) | no | orchestration/messaging/cancellation-authority.ts, cancellation.ts | F4 |
 | `aegis.orchestrator_intake(integer)` | aegis_ci_admin | pg_catalog, aegis (kept) | no | orchestration/messaging/runtime.ts | F4 |
 | `aegis.refuse_request_consumption_after_cancel()` | aegis_ci_admin | pg_catalog, aegis (kept) | no | orchestration/messaging/cancellation-authority.ts | trigger; cancellation path, F4 |
-| `aegis.record_case_change()` | aegis_ci_admin | pg_catalog (kept) | no | trigger (SQL) | audit trigger; B1.4 coverage, not re-probed in B1.6 |
+| `aegis.record_case_change()` | aegis_ci_admin | pg_catalog (kept) | no | trigger (SQL) | audit trigger; B1.4 coverage, exercised at `7a06b3e` by the integration tests named in the current-head section |
 | `aegis.enforce_tool_approval_transition()` | aegis_authority_owner | pg_catalog, pg_temp | no | trigger on tool_approvals | covered: approval probes (direct write refused by privilege; decision through production path) |
 | `aegis.workflow_checkpoint_guard()` | aegis_authority_owner | pg_catalog, pg_temp | no | trigger on checkpoints | covered: checkpoint probes |
 | `aegis.workflow_execution_checkpoint()` | aegis_authority_owner | pg_catalog, pg_temp | no | trigger on executions | covered: checkpoint omission probe |
@@ -88,19 +153,19 @@ Columns: owner and search_path are from the head catalogue. "Runtime EXEC" is th
 | `aegis_authority.workflow_create_execution(text,integer,text)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | storage/database.ts; workflow/durable-store.ts | covered: store creation and recovery identity |
 | `aegis_authority.workflow_claim(uuid,text,integer)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | storage/database.ts; workflow/durable-store.ts | covered: lease lifecycle, takeover and requeue races |
 | `aegis_authority.workflow_recoverable(uuid)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | storage/database.ts; workflow/durable-store.ts | covered: recovery identity and bounded recovery |
-| `aegis_authority.take_rate_token(text)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | security/postgres-rate-limiter.ts; storage/database.ts | B1.5 coverage (rate limit); not re-probed in B1.6 |
-| `aegis_authority.store_chunk_embedding(uuid,uuid,text,text,text)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | retrieval/vector-retrieval.ts; storage/database.ts | B1.4 coverage; not re-probed in B1.6 |
+| `aegis_authority.take_rate_token(text)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | security/postgres-rate-limiter.ts; storage/database.ts | B1.5 coverage (rate limit); exercised at `7a06b3e` by the integration tests named in the current-head section |
+| `aegis_authority.store_chunk_embedding(uuid,uuid,text,text,text)` | aegis_authority_owner | pg_catalog, pg_temp | **yes** | retrieval/vector-retrieval.ts; storage/database.ts | B1.4 coverage; exercised at `7a06b3e` by the integration tests named in the current-head section |
 | `aegis_authority.embeddable_chunk(uuid,uuid)` | aegis_authority_owner | pg_catalog, pg_temp | no (EXECUTE revoked from aegis_app by 032) | called inside store_chunk_embedding | covered by the exact ten-function probe |
-| `aegis_authority.gateway_cancel_event()` | aegis_authority_owner | pg_catalog, pg_temp | no | trigger on gateway events | B1.4 coverage (gateway events); not re-probed in B1.6 |
-| `aegis_authority.gateway_cancel_guard()` | aegis_authority_owner | pg_catalog, pg_temp | no | trigger | B1.4 coverage; not re-probed in B1.6 |
-| `aegis_authority.gateway_execution_created()` | aegis_authority_owner | pg_catalog, pg_temp | no | trigger | B1.4 coverage; not re-probed in B1.6 |
+| `aegis_authority.gateway_cancel_event()` | aegis_authority_owner | pg_catalog, pg_temp | no | trigger on gateway events | B1.4 coverage (gateway events); exercised at `7a06b3e` by the integration tests named in the current-head section |
+| `aegis_authority.gateway_cancel_guard()` | aegis_authority_owner | pg_catalog, pg_temp | no | trigger | B1.4 coverage; exercised at `7a06b3e` by the integration tests named in the current-head section |
+| `aegis_authority.gateway_execution_created()` | aegis_authority_owner | pg_catalog, pg_temp | no | trigger | B1.4 coverage; exercised at `7a06b3e` by the integration tests named in the current-head section |
 | `aegis_migrations.applied_versions()` | (migration owner) | pg_catalog, aegis_migrations | **yes** (granted by migration 014; the readiness read of migration names only) | readiness.ts | covered by the executable-list probe (eleven entries) |
 
 Summary of the walk:
 - Runtime-executable by `aegis_app`: exactly eleven functions, the ten in `aegis_authority` marked **yes** above plus `aegis_migrations.applied_versions()`. The catalogue probe asserts this exact set (ordered name list), and that no `aegis` definer and no `embeddable_chunk`, `approval_lease_live` or gateway trigger is executable by the runtime login.
 - Triggers and internal helpers are reached only through the definers above or through table writes. Table writes by `aegis_app` are constrained by column grants and by the guards (next section).
 - Owner: every `aegis_authority` definer is owned by `aegis_authority_owner`. The `aegis` definers are owned by the migration role used in CI (`aegis_ci_admin`). Whether that role has `BYPASSRLS` in a deployed environment has not been verified in this record. This is OPEN, and it bears on F4.
-- Indirect reads and writes through definers: the approval, lease, checkpoint and attempt paths are probed at runtime through the production store and through raw statements. `bound_grant` and `verify_assertion` have no direct-call probe (OPEN). `record_case_change`, the gateway triggers and the rate-limit and embedding definers rely on earlier-phase coverage and are not re-probed in B1.6 (OPEN for an exhaustive B1.6 walk).
+- Indirect reads and writes through definers: the approval, lease, checkpoint and attempt paths are probed at runtime through the production store and through raw statements. `bound_grant` and `verify_assertion` have direct-call probes (`9bcc787`, section "B1.6 direct calls to the verifier and the grant function"). `record_case_change`, the gateway triggers and the rate-limit and embedding definers rely on earlier-phase coverage and are exercised at `7a06b3e` by the integration tests named in the current-head section The walk is exhaustive over the 25 definers in the head catalogue; per-branch coverage of each trigger is not claimed.
 
 ## Column privileges and guard-protected writes (new finding, runtime-confirmed at `003731c`)
 
@@ -169,26 +234,28 @@ What this establishes: in CI, the runtime login `aegis_app` has no superuser or 
 
 ## Coverage of the definers outside the B1.6 probes
 
-- `aegis.record_case_change` (audit trigger, migration 028): the B1.6 probe at the case-audit timestamp test confirms the database clock is used and the search_path pin is `pg_catalog`. Its audit behaviour is covered by the B1.4 qualification (`docs/F3-B1-4-ENFORCEMENT.md`, qualified implementation `04d72bb`, CI run `46339295649`). Not re-probed in B1.6.
-- Gateway triggers (`gateway_execution_created`, `gateway_cancel_event`, `gateway_cancel_guard`, migrations 030 and 031): the gateway event and cancellation guard behaviour is covered by the B1.4 qualification (CI run `46339295649`, section 4 of `docs/F3-B1-4-ENFORCEMENT.md`). Not re-probed in B1.6.
-- Rate-limit definer `take_rate_token` (migration 033): covered by the B1.5 qualification (CI run `46359804680`, section 4: exact capacity under concurrency, unregistered bucket refused, no verified identity fails closed). Not re-probed in B1.6.
-- Embedding definer `store_chunk_embedding` (migration 031): covered by the B1.4 qualification (CI run `46339295649`). Not re-probed in B1.6.
+- `aegis.record_case_change` (audit trigger, migration 028): the B1.6 probe at the case-audit timestamp test confirms the database clock is used and the search_path pin is `pg_catalog`. Its audit behaviour is covered by the B1.4 qualification (`docs/F3-B1-4-ENFORCEMENT.md`, qualified implementation `04d72bb`, CI run `46339295649`). Exercised at `7a06b3e` by the named tests in the current-head section (B1.4 and B1.5 runs remain the historical qualification).
+- Gateway triggers (`gateway_execution_created`, `gateway_cancel_event`, `gateway_cancel_guard`, migrations 030 and 031): the gateway event and cancellation guard behaviour is covered by the B1.4 qualification (CI run `46339295649`, section 4 of `docs/F3-B1-4-ENFORCEMENT.md`). Exercised at `7a06b3e` by the named tests in the current-head section (B1.4 and B1.5 runs remain the historical qualification).
+- Rate-limit definer `take_rate_token` (migration 033): covered by the B1.5 qualification (CI run `46359804680`, section 4: exact capacity under concurrency, unregistered bucket refused, no verified identity fails closed). Exercised at `7a06b3e` by the named tests in the current-head section (B1.4 and B1.5 runs remain the historical qualification).
+- Embedding definer `store_chunk_embedding` (migration 031): covered by the B1.4 qualification (CI run `46339295649`). Exercised at `7a06b3e` by the named tests in the current-head section (B1.4 and B1.5 runs remain the historical qualification).
 
 ## Caveats
 
-- The temporary-function probe is runtime observation, not proof of a pin.
+- The runtime shadow-function probe was removed in `feb05e9`; the protection is the exact pin allowlist in the catalogue probe, not a runtime test.
 - `waitForBlocked` counts any lock waiter in the database. The integration config sets `fileParallelism: false`, so that is acceptable here.
 - Error messages in the lock-wait diagnostic are truncated to 60 characters and are not filtered. No parameter or capability value is in that text (parameters are bound), but a message is not a guarantee.
-- Refusal classes are broad in the races (42501, P0001, 40001). The matrix tests match guard messages; the races match only the class.
+- Race outcomes are exact (`7a06b3e`): success, the boolean false, or a SQLSTATE 42501 refusal with its message. Any other error is rethrown. Refusal message, not only class, is asserted for each race that refuses.
 
-## OPEN (not passed)
+## OPEN at `7a06b3e` (not passed)
 
-1. **Definer reachability, indirect effects**: the walk covers all 25 head definers, the eleven runtime-executable ones are asserted exactly, and the verifier and grant function have direct-call probes at `9bcc787`. Not probed at runtime: the rate-limit, embedding and gateway definers and `record_case_change` (covered by the earlier phases, listed above); indirect writes made by triggers on behalf of the runtime login are covered only by the attempt and checkpoint probes, not by a complete trigger walk.
-2. **Deployed role attributes**: `BYPASSRLS` and superuser status are established only for the CI roles (see the role table). A deployed environment's roles are not observed. This is not closed by CI.
-3. **Column guards without a direct probe**: `next_attempt_at`, `last_error_class` and `cancel_requested` have no direct-write probe with an exact message. The guard lines are cited in the column section; a probe is not yet written.
-4. **Review**: the whole-diff review completed for `cadec797..049569d`. The change review for `049569d..9bcc787` is in the review section. Any later code change needs its own re-review before it is final.
-5. **Documents**: updated for `9bcc787` in this pass. A later documentation-only commit does not change the implementation evidence.
-6. **Gates**: the CI job at `9bcc787` passed lint, typecheck, unit, web, PostgreSQL, build, whitespace, Terraform and coverage. Individual local gates were not re-run; PostgreSQL is unavailable locally.
+1. **Deployed role attributes (F3 residual scope).** Superuser and `BYPASSRLS` status is established only for the CI roles (see the role table). The attributes of any deployed role are not observed. CI cannot show deployment configuration, so this cannot close on CI evidence.
+2. **Connection-replay backend (pid) check is not isolated.** Two sessions with the same transaction id are not possible in one database, so the pid binding cannot be tested alone. The probe refuses by the transaction binding. This is a structural limitation of the test design, not a defect found.
+3. **Verifier branches share one refusal string,** `authority assertion refused`. The probes attribute refusals by same-shape positive controls and by changing one variable at a time. They cannot show which verifier branch refused.
+4. **Timing windows may limit slow runners.** The takeover test (3 s lease, 3.5 s wait), the decision race (3 s expiry, 3.5 s wait) and the 5 s pool statement timeout can fail a slow runner. A failure is loud; no test passes falsely because of timing.
+5. **Trigger walk is exhaustive over the 25 definers, not per branch.** Earlier-phase tests exercise the rate-limit, embedding, gateway and audit paths (see the current-head section). Per-branch coverage of every guard line is not claimed.
+6. **Gates at `7a06b3e`.** CI passed every step of run `46659572378`. Local lint, typecheck and the unit coverage gate passed on the probe commits. Migrations 001 to 036 are unchanged since `cadec797`; migration 037 is the only addition.
+
+B1.6 and F3 remain **OPEN** because item 1 is part of F3's residual scope and cannot be demonstrated from CI. F2, F4 and F7 have not been started.
 
 ## Second review: `049569d..9bcc787` (read-only, `aegis-security-reviewer`, changes are test code only)
 
@@ -200,17 +267,17 @@ What this establishes: in CI, the runtime login `aegis_app` has no superuser or 
   4. **Stale capability (nit).** The refusal comes from the lease state, not the token, so the probe does not show the token specifically gets no authority. Disposition: comment corrected at `58b4ca5`. A probe that isolates the token while the lease is live is not written.
   5. **Shared verifier message (nit).** `authority assertion refused` covers all verifier failures, so the message does not separate the rules. Disposition: accepted. Each probe is attributed by its same-shape positive control and by changing one variable only.
   6. **Secrets (none found).** The probes select only purpose and tenant, and failures print only rows, code and message.
-- Not re-reviewed: the fixes at `58b4ca5`.
+- The fixes at `58b4ca5` were re-reviewed read-only at `642f771` (subagent `a506cc48`, no findings in scope).
 
 ## First review: `cadec797..049569d` (read-only, `aegis-security-reviewer`)
 
 - Scope read: the whole B1.6 diff (migration 037, the adversarial test file, `transaction.ts`, the test-count updates and the docs), with the migrations named in each claim (014, 016, 017, 018, 032, 033, 034, 035, 036). The reviewer had no git access and worked from the diff file. The execution guard was read in full by the reviewer for lines 82 to 206 and by the record author for lines 1 to 260. This is a read-only review, not a pass.
 - Findings and their disposition:
-  1. **Column guards (reported as important, partly incorrect).** The report said a tenant member could cancel a pending execution or drop an expired lease without the capability. The guard's starter gate (036:75-76) limits every direct update to the starter, so a non-starter member cannot. The remaining case, a starter clearing an expired lease, gives no authority (see the column section). Disposition: recorded as a residual nit; a probe is OPEN.
+  1. **Column guards (reported as important, partly incorrect).** The report said a tenant member could cancel a pending execution or drop an expired lease without the capability. The guard's starter gate (036:75-76) limits every direct update to the starter, so a non-starter member cannot. The remaining case, a starter clearing an expired lease, gives no authority (see the column section). Disposition: recorded as a residual nit; probes added in `642f771` and passing at `7a06b3e`.
   2. **Migration 037 claim (confirmed).** 037 revokes SELECT and INSERT on the three tables (restating 018) and USAGE on the three sequences (the effective change). No migration 001 to 036 is in the diff.
   3. **Definer list (confirmed, with one gap).** The ten authority definers match the grants. The probe omitted `aegis_migrations.applied_versions`, which the runtime login can execute (migration 014). Disposition: fixed in `f80c917`; the list has eleven entries.
   4. **Sequences (confirmed).** 016 and 017 granted USAGE only; 037 revokes it; no SELECT or UPDATE grant was found. The identity default needs the inserter's INSERT privilege, which `aegis_app` never had.
-  5. **Loose attribution (important, OPEN).** The credential-matrix tests (lines 180 to 322) accept `zero_rows`, `denied_permission` or `refused_guard` together. A genuine-read control is a separate session, so it does not show which rule refused the attack. Disposition: OPEN; each attack needs its own exact SQLSTATE and message, verified by CI.
+  5. **Loose attribution (important; resolved at `7a06b3e`).** The credential-matrix tests (lines 180 to 322) accept `zero_rows`, `denied_permission` or `refused_guard` together. A genuine-read control is a separate session, so it does not show which rule refused the attack. Disposition: resolved. Every assertion-attack probe asserts an exact SQLSTATE and an anchored message (commits `09a5ca2`, `11b9442`); the race helper was tightened in `1e03895` and `7a06b3e`.
   6. **Requeue against a cancelled row (nit).** The assertion accepted either a zero-row result or a message match. Disposition: fixed in `36db4f4` and `f80c917`. The statement returns zero rows without an error because the requeue purpose's row policy does not expose the row for update; the terminal guard is not reached by this statement. The probe asserts exactly that, and checks that the row exists and stays cancelled.
   7. **Shadow probe (nit).** It passes if the runtime login cannot create a temporary function, so it does not prove the pin. The comment says so. Disposition: kept as observation only.
   8. **Secret printing (nit, no leak found).** Capability values are compared as booleans; the lock diagnostic truncates messages to 60 characters and does not include parameters.
@@ -223,8 +290,8 @@ What this establishes: in CI, the runtime login `aegis_app` has no superuser or 
 - F7: ingestion role, including catalogue access-mode policies.
 - T2: trusted-process and signing-key compromise, separately scoped and not closed by F3.
 
-F2, F4 and F7 have not been started in this pass. The instruction to proceed to them depends on B1.6 qualifying, and B1.6 has open items 1 to 4, so they are not started.
+F2, F4 and F7 have not been started. They depend on B1.6 qualifying, and B1.6 remains open (see the OPEN section).
 
 ## Acceptance status
 
-F3 technical PASS: NOT CLAIMED. B1.6 is not closed while items 1 to 4 above are open.
+F3 technical PASS: NOT CLAIMED. B1.6 is not closed: the technical criteria in the current-head section are demonstrated at `7a06b3e`, but F3 residual scope (deployed role attributes, item 1 of the OPEN section) is not demonstrated.
