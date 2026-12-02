@@ -40,4 +40,4 @@ Done at `7a06b3e` (not open): direct calls to `bound_grant` and `verify_assertio
 - No attribution trailers in commits.
 
 ## Next executable action
-Commit and push the documentation records to `security-authority-b1` as an ordinary fast-forward; read the exact-head CI result and raw logs for that documentation head; then update the PR #84 body to it. B1.6 stays open until the deployed-role residual scope is demonstrated by an authorized environment. F2, F4 and F7 are not started; T2 is separately scoped.
+B1.6/F3 cannot be closed from repository or CI evidence under the stated restrictions: the deployed role attributes (residual scope) need a read-only catalogue query by an authorized operator against each deployed database, or a successful `verifyRuntimeRole` record from a deployed environment. Until that evidence exists, B1.6 and F3 stay open. F2, F4 and F7 are not started and depend on B1.6/F3 completion. The consolidated independent-review handover is not reached. T2 remains separately scoped.

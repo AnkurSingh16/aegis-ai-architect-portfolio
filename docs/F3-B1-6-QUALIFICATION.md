@@ -246,6 +246,27 @@ What this establishes: in CI, the runtime login `aegis_app` has no superuser or 
 - Error messages in the lock-wait diagnostic are truncated to 60 characters and are not filtered. No parameter or capability value is in that text (parameters are bound), but a message is not a guarantee.
 - Race outcomes are exact (`7a06b3e`): success, the boolean false, or a SQLSTATE 42501 refusal with its message. Any other error is rethrown. Refusal message, not only class, is asserted for each race that refuses.
 
+## Deployed role attributes: what repository evidence can and cannot establish
+
+Question: can the deployed database's role attributes (superuser, `BYPASSRLS`, role memberships of the runtime and owner roles) be established from the repository, without deployment or production access?
+
+Repository-side evidence (what it establishes):
+- Declared intent, in migrations: `aegis_fixture` (020), `aegis_authority_owner` (027) and the workload roles (018) are created `NOLOGIN ... NOBYPASSRLS` (and `NOINHERIT`). These are DDL statements; they show what the migrations request, not what any database holds.
+- Declared intent, in the repository's provisioning code: `apps/api/src/storage/migrations.ts` creates `aegis_app` and `aegis_ingest` as `LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT NOREPLICATION` when they are missing, and checks the attributes of an existing role before proceeding (lines 24, 49).
+- Runtime enforcement, in code: `apps/api/src/storage/database.ts` `verifyRuntimeRole` (lines 14 to 30) refuses a connection whose role is not `aegis_app`, is a superuser or `BYPASSRLS`, can create roles, databases or schemas, has memberships, or can create in the `aegis` or `public` schemas. `apps/api/src/storage/cli.ts` calls it (line 12). The migration-upgrade test asserts the success path. This is a guard in the application, not a measurement of a deployed role.
+- CI measurement, in the exact-head CI run: `authority-catalogue.integration.test.ts`, `storage.integration.test.ts`, `documents.integration.test.ts`, `execution-store.integration.test.ts`, `migration-upgrade.integration.test.ts`, and the B1.6 probe "the runtime login has no superuser, RLS bypass, role or database creation attributes" read `pg_roles` for the CI roles. They passed at `7a06b3e`. They establish the attributes of the roles that CI creates.
+
+What remains unobservable under the stated restrictions:
+- The attributes of any deployed role, in any environment, including `aegis_app`, `aegis_ingest`, `aegis_authority_owner` and the migration or administrator role.
+- Whether a deployed owner of the `aegis` definers (for example the migration role) has `BYPASSRLS` or superuser. In CI it does (`aegis_ci_admin`), and the definers that read across tenants rely on that. Whether the deployed owner has it is not known.
+- Whether the deployed database has any role memberships or grants that the CI database does not (the catalogue probe covers CI only).
+- Whether a deployed API process ever ran `verifyRuntimeRole` against the deployed role successfully. No deployment log or runtime record is available.
+- Whether the deployed roles were created by `migrations.ts`, by a different operator script, or by hand.
+
+Evidence that would close this item (not available here): a read-only catalogue query against each deployed database, run by an authorized operator, returning `rolsuper`, `rolbypassrls`, `rolcreaterole`, `rolcreatedb`, `rolinherit`, `rolreplication` and `pg_auth_members` for the runtime, ingestion, owner and administrator roles; or the successful `verifyRuntimeRole` result from a deployed environment. Neither is authorized in this pass: no deployment, production data or production access.
+
+Status: **OPEN**. The repository establishes the intended attributes and a runtime guard, and CI measures the CI roles. It does not establish the deployed roles. This is a documented unknown, not a resolved item.
+
 ## OPEN at `7a06b3e` (not passed)
 
 1. **Deployed role attributes (F3 residual scope).** Superuser and `BYPASSRLS` status is established only for the CI roles (see the role table). The attributes of any deployed role are not observed. CI cannot show deployment configuration, so this cannot close on CI evidence.
@@ -294,4 +315,4 @@ F2, F4 and F7 have not been started. They depend on B1.6 qualifying, and B1.6 re
 
 ## Acceptance status
 
-F3 technical PASS: NOT CLAIMED. B1.6 is not closed: the technical criteria in the current-head section are demonstrated at `7a06b3e`, but F3 residual scope (deployed role attributes, item 1 of the OPEN section) is not demonstrated.
+F3 technical PASS: NOT CLAIMED. B1.6 is not closed: the technical criteria in the current-head section are demonstrated at `7a06b3e`, but the F3 residual scope (deployed role attributes, OPEN item 1 and the section above) is not demonstrated. It cannot be demonstrated from repository or CI evidence under the stated restrictions.
