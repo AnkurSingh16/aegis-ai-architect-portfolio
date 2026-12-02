@@ -1,8 +1,11 @@
+import type { VerifiedIdentity } from '../auth/authority-session.js';
 /** A request to take one token for a tenant's registered agent. */
 export interface RateLimitRequest {
   readonly tenantId: string;
   readonly agentId: string;
   readonly now: Date;
+  /** The verified identity the spend is charged to. Shared limits are enforced by the database for this identity. */
+  readonly identity?: VerifiedIdentity;
 }
 
 /**

@@ -1,3 +1,4 @@
+import { boundRunner } from '../../auth/authority-session.js';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Pool, PoolClient } from 'pg';
 import { createDatabasePool } from '../../storage/database.js';
@@ -206,8 +207,8 @@ const reconcile = (options: Partial<ReconcileOptions> = {}, pool: Pool = h.pools
 
 /** The gateway's production runner, with an optional pause inside the transaction (after the request statement, before COMMIT). */
 type Pause = { reached: (pid: number) => void; proceed: Promise<void> };
-const gatewayRunner = (pause?: Pause): never => ((tenant: string, op: (c: TenantQueryable) => Promise<unknown>) =>
-  withMessagingContext(h.pools.gateway, { tenantId: tenant }, async (client) => {
+const gatewayRunner = (pause?: Pause): never => ((tenant: string, purpose: string, op: (c: TenantQueryable) => Promise<unknown>) =>
+  boundRunner(h.pools.gateway, readerPrincipal())(tenant, purpose as never, async (client) => {
     const result = await op(client);
     if (pause) { pause.reached(await pidOf(client)); await pause.proceed; }
     return result;

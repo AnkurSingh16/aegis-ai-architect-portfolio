@@ -1,4 +1,5 @@
-import { createTestAuthentication } from '../auth/test-authentication.js';
+import { createTestAuthentication, TEST_ISSUER } from '../auth/test-authentication.js';
+import { principalRef } from '../auth/principal-ref.js';
 import { describe, expect, it } from 'vitest';
 import { type AgentRegistration, type ApprovalRecord, type ApprovalStore, actionDigest, canonicalJson, type RequestContext, type ToolCall, type ToolDefinition, ToolGateway, verifiedRequestContext } from './tool-policy-gateway.js';
 
@@ -22,9 +23,9 @@ function makeStore(records: ApprovalRecord[] = []): ApprovalStore & { consumed: 
       const record = byId.get(id);
       return record && record.tenantId === tenantId ? record : undefined;
     },
-    consume: async (id) => {
-      if (consumed.has(id)) return false;
-      consumed.add(id);
+    consume: async (request) => {
+      if (consumed.has(request.approvalId)) return false;
+      consumed.add(request.approvalId);
       return true;
     },
   };
@@ -35,14 +36,21 @@ function gateway(store = makeStore()): ToolGateway {
 }
 
 const auth = await createTestAuthentication();
+const EXECUTION = '44444444-4444-4444-8444-444444444444';
+/** The current attempt's capability in these unit tests (the fake store checks the binding, not the digest). */
+const LEASE_TOKEN = 'unit-lease-capability';
+
 const ctx = async (overrides: Partial<RequestContext> = {}): Promise<RequestContext> => verifiedRequestContext(
   await auth.principal(overrides.userId ?? 'user-1', overrides.userScopes ?? ['cases:read', 'cases:write']),
-  { tenantId: overrides.tenantId ?? 'tenant-a', agentId: overrides.agentId ?? 'triage-agent', now: overrides.now ?? NOW },
+  { tenantId: overrides.tenantId ?? 'tenant-a', agentId: overrides.agentId ?? 'triage-agent', now: overrides.now ?? NOW, executionId: overrides.executionId ?? EXECUTION,
+    leaseToken: LEASE_TOKEN },
 );
 
 const closeArgs = { caseId: 'CASE-1' };
 const approval = (overrides: Partial<ApprovalRecord> = {}): ApprovalRecord => ({
   approvalId: 'apr-1', status: 'approved', approvedBy: 'reviewer-9', tenantId: 'tenant-a',
+  requestedByRef: principalRef(TEST_ISSUER, 'user-1'), decidedByRef: principalRef(TEST_ISSUER, 'reviewer-9'),
+  executionId: EXECUTION, toolName: 'case.close',
   expiresAt: new Date(NOW.getTime() + 60_000), actionDigest: actionDigest('tenant-a', 'case.close', closeArgs), ...overrides,
 });
 
@@ -123,8 +131,9 @@ describe('tool policy gateway: adversarial denials', () => {
       [{ status: 'pending' }, 'approval_not_approved'],
       [{ status: 'rejected' }, 'approval_not_approved'],
       [{ expiresAt: new Date(NOW.getTime() - 1) }, 'approval_expired'],
-      [{ approvedBy: 'user-1' }, 'approval_self_approved'],
-      [{ approvedBy: 'triage-agent' }, 'approval_self_approved'],
+      [{ decidedByRef: principalRef(TEST_ISSUER, 'user-1') }, 'approval_self_approved'],
+      [{ executionId: '55555555-5555-4555-8555-555555555555' }, 'approval_required'],
+      [{ toolName: 'case.read' }, 'approval_required'],
     ];
     for (const [override, reason] of cases) {
       const store = makeStore([approval(override)]);
@@ -150,7 +159,8 @@ describe('tool policy gateway: adversarial denials', () => {
 
   it('fails closed when an approval cannot be consumed', async () => {
     const store = makeStore([approval()]);
-    await store.consume('apr-1', 'tenant-a', NOW); // pre-consumed by someone else
+    await store.consume({ approvalId: 'apr-1', tenantId: 'tenant-a', executionId: EXECUTION, toolName: 'case.close',
+      actionDigest: actionDigest('tenant-a', 'case.close', closeArgs), identity: (await ctx()).identity, leaseToken: LEASE_TOKEN }); // pre-consumed by someone else
     const decision = await authorise(gateway(store), { toolName: 'case.close', arguments: closeArgs, approvalId: 'apr-1' }, await ctx());
     expect(decision.allowed).toBe(false);
     expect(decision.runId).toBeUndefined();

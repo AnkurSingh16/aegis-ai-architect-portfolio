@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import type { TenantQueryable, TenantRunner } from '../security/tool-approval-store.js';
+import type { TenantQueryable } from '../security/tool-approval-store.js';
+import type { AuthorityPurpose } from '../auth/authority-session.js';
 import { limits } from './contracts.js';
 
 /**
@@ -17,7 +18,10 @@ export class GatewayError extends Error {
   constructor(readonly code: 'forbidden' | 'invalid_request' | 'idempotency_conflict' | 'not_found' | 'unavailable') { super(code); }
 }
 
-export interface Principal { readonly issuer: string; readonly subject: string; readonly scopes: ReadonlySet<string> }
+export interface Principal { readonly issuer: string; readonly subject: string; readonly scopes: ReadonlySet<string>; readonly expiresAt: number }
+
+/** Runs one operation under authority bound to the verified principal, the tenant and the operation purpose. Supplied by the route layer. */
+export type AuthorityRunner = <T>(tenantId: string, purpose: AuthorityPurpose, operation: (client: TenantQueryable) => Promise<T>) => Promise<T>;
 
 /** The scopes an investigation runs with. A ceiling fixed here, not a copy of the request. */
 export const INVESTIGATION_SCOPES = ['case:read', 'document:read'] as const;
@@ -39,11 +43,15 @@ export function validateQuestion(value: unknown): string {
   return question;
 }
 
-async function membershipRole(client: TenantQueryable, principal: Principal, tenantId: string): Promise<'reader' | 'operator'> {
-  const row = (await client.query<{ role: string }>(
-    'SELECT role FROM aegis.memberships WHERE issuer = $1 AND subject = $2 AND tenant_id = $3', [principal.issuer, principal.subject, tenantId])).rows[0];
+/**
+ * Actual membership and principal identity come from the database grant, never from this process. The database derives the principal
+ * reference from the verified issuer and subject. A mismatch with this module's digest, or no grant, is refused.
+ */
+async function requireBoundPrincipal(client: TenantQueryable, purpose: AuthorityPurpose, digest: string): Promise<void> {
+  const row = (await client.query<{ role: string; principal_ref: string }>(
+    'SELECT g.role, g.principal_ref FROM aegis_authority.bound_grant($1) g', [purpose])).rows[0];
   if (row?.role !== 'reader' && row?.role !== 'operator') throw new GatewayError('forbidden');
-  return row.role;
+  if (row.principal_ref !== digest) throw new GatewayError('forbidden');
 }
 
 function requireRead(principal: Principal): void {
@@ -52,7 +60,7 @@ function requireRead(principal: Principal): void {
 
 export interface SubmitResult { readonly executionId: string; readonly created: boolean }
 
-export async function submitInvestigation(run: TenantRunner, principal: Principal, input: {
+export async function submitInvestigation(run: AuthorityRunner, principal: Principal, input: {
   tenantId: string; idempotencyKey: string; question: unknown;
 }): Promise<SubmitResult> {
   requireRead(principal);
@@ -60,8 +68,8 @@ export async function submitInvestigation(run: TenantRunner, principal: Principa
   const question = validateQuestion(input.question);
   const digest = principalDigest(principal.issuer, principal.subject);
   const questionDigest = createHash('sha256').update(question, 'utf8').digest('hex');
-  return run(input.tenantId, async (client) => {
-    await membershipRole(client, principal, input.tenantId);
+  return run(input.tenantId, 'investigation_create', async (client) => {
+    await requireBoundPrincipal(client, 'investigation_create', digest);
     const inserted = await client.query<{ execution_id: string }>(
       `INSERT INTO aegis.agent_executions (tenant_id, idempotency_key, principal_ref, principal_scopes, root_agent, max_depth,
          max_delegations, max_steps, grant_ttl_seconds, max_attempts)
@@ -77,7 +85,7 @@ export async function submitInvestigation(run: TenantRunner, principal: Principa
            LEFT JOIN aegis.investigation_requests r ON r.execution_id = e.execution_id AND r.tenant_id = e.tenant_id
           WHERE e.tenant_id = $1 AND e.idempotency_key = $2`,
         [input.tenantId, input.idempotencyKey])).rows[0] as ({ execution_id: string; principal_ref: string; question_digest: string | null } | undefined);
-      if (!existing) throw new GatewayError('unavailable');
+      if (!existing) throw new GatewayError('idempotency_conflict');
       // The same key must come from the same principal AND carry the same question. Anything else is a conflicting request, not a replay.
       if (existing.principal_ref !== digest) throw new GatewayError('idempotency_conflict');
       if (existing.question_digest !== questionDigest) throw new GatewayError('idempotency_conflict');
@@ -88,9 +96,7 @@ export async function submitInvestigation(run: TenantRunner, principal: Principa
       `INSERT INTO aegis.investigation_requests (execution_id, tenant_id, question, question_digest, principal_ref)
        VALUES ($1, $2, $3, $4, $5)`,
       [executionId, input.tenantId, question, questionDigest, digest]);
-    await client.query(
-      `INSERT INTO aegis.agent_execution_events (tenant_id, execution_id, event_type, outcome, reason, fencing_token)
-       VALUES ($1, $2, 'execution_created', 'accepted', NULL, 0)`, [input.tenantId, executionId]);
+    // The execution_created event is written by the database in the same statement as the execution (migration 030); the gateway cannot write it.
     return { executionId, created: true };
   });
 }
@@ -104,12 +110,12 @@ export interface InvestigationView {
     readonly citations: unknown; readonly reviewerDecision: string; readonly failureReason: string | null };
 }
 
-export async function readInvestigation(run: TenantRunner, principal: Principal, input: { tenantId: string; executionId: string }): Promise<InvestigationView> {
+export async function readInvestigation(run: AuthorityRunner, principal: Principal, input: { tenantId: string; executionId: string }): Promise<InvestigationView> {
   requireRead(principal);
   if (!UUID.test(input.tenantId) || !UUID.test(input.executionId)) throw new GatewayError('invalid_request');
   const digest = principalDigest(principal.issuer, principal.subject);
-  return run(input.tenantId, async (client) => {
-    await membershipRole(client, principal, input.tenantId);
+  return run(input.tenantId, 'investigation_read', async (client) => {
+    await requireBoundPrincipal(client, 'investigation_read', digest);
     const row = (await client.query<{ workflow_stage: string; status: string; cancel_requested: boolean; principal_ref: string }>(
       'SELECT workflow_stage, status, cancel_requested, principal_ref FROM aegis.agent_executions WHERE execution_id = $1 AND tenant_id = $2',
       [input.executionId, input.tenantId])).rows[0];
@@ -132,28 +138,26 @@ export async function readInvestigation(run: TenantRunner, principal: Principal,
  * READ COMMITTED a concurrent finalisation makes the UPDATE match nothing, and the re-read then reports the committed terminal state.
  * The request event is written only by the transition that set the flag, so repeated requests are idempotent.
  */
-export async function requestCancellation(run: TenantRunner, principal: Principal, input: { tenantId: string; executionId: string; reason: string }):
+export async function requestCancellation(run: AuthorityRunner, principal: Principal, input: { tenantId: string; executionId: string; reason: string }):
   Promise<{ accepted: boolean; state: 'cancel_requested' | 'already_requested' | 'terminal' }> {
   requireRead(principal);
   if (!UUID.test(input.tenantId) || !UUID.test(input.executionId)) throw new GatewayError('invalid_request');
   if (!/^[a-z_]{1,40}$/.test(input.reason)) throw new GatewayError('invalid_request');
   const digest = principalDigest(principal.issuer, principal.subject);
-  return run(input.tenantId, async (client) => {
-    await membershipRole(client, principal, input.tenantId);
+  return run(input.tenantId, 'investigation_cancel', async (client) => {
+    await requireBoundPrincipal(client, 'investigation_cancel', digest);
     const owned = (await client.query<{ principal_ref: string; status: string }>(
       'SELECT principal_ref, status FROM aegis.agent_executions WHERE execution_id = $1 AND tenant_id = $2', [input.executionId, input.tenantId])).rows[0];
     if (!owned || owned.principal_ref !== digest) throw new GatewayError('not_found');
     if (['succeeded', 'failed', 'cancelled'].includes(owned.status)) return { accepted: false, state: 'terminal' as const };
     const transitioned = await client.query<{ execution_id: string }>(
-      `UPDATE aegis.agent_executions SET cancel_requested = true, cancel_reason = COALESCE(cancel_reason, $3),
-          version = version + 1, updated_at = clock_timestamp()
+      `UPDATE aegis.agent_executions SET cancel_requested = true, cancel_reason = COALESCE(cancel_reason, $3)
         WHERE execution_id = $1 AND tenant_id = $2 AND principal_ref = $4 AND NOT cancel_requested
           AND status NOT IN ('succeeded', 'failed', 'cancelled')
         RETURNING execution_id`,
       [input.executionId, input.tenantId, input.reason, digest]);
     if (transitioned.rows.length === 1) {
-      await client.query(`INSERT INTO aegis.agent_execution_events (tenant_id, execution_id, event_type, outcome, reason, actor_agent,
-          actor_instance) VALUES ($1, $2, 'cancel_requested', 'accepted', 'requested', NULL, $3)`, [input.tenantId, input.executionId, digest]);
+      // The cancel_requested event is written by the database on the false-to-true transition (migration 030).
       return { accepted: true, state: 'cancel_requested' as const };
     }
     // Nothing changed: either a request already exists, or the execution became terminal under a concurrent write. Re-read the committed row.

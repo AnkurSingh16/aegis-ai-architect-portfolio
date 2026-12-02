@@ -1,3 +1,4 @@
+import { boundRunner } from '../../../auth/authority-session.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
@@ -11,7 +12,6 @@ import { withMessagingContext } from '../context.js';
 import { reconcileCancellations } from '../cancellation.js';
 import { ROOT_AGENT } from '../workflow.js';
 import { submitInvestigation, type Principal } from '../../../investigation/gateway.js';
-import type { TenantQueryable } from '../../../security/tool-approval-store.js';
 import type { ExecutionHooks } from '../../persistence/execution-store.js';
 
 // Shared helpers for P5 and P8 integration tests. Test code only. Each agent acts through its own database role, as in production.
@@ -165,14 +165,13 @@ export async function closeHarness(h: Harness): Promise<void> {
   await h.adminPool.end();
 }
 
-export const readerPrincipal = (subject = 'test-reader'): Principal => ({ issuer: TEST_ISSUER, subject, scopes: new Set(['read:cases']) });
+export const readerPrincipal = (subject = 'test-reader'): Principal => ({ issuer: TEST_ISSUER, subject, scopes: new Set(['read:cases']), expiresAt: 4102444800 });
 
 /** Submits through the gateway, then starts the investigation through the orchestrator's intake transaction. */
 export async function startInvestigation(h: Harness, options: { tenantId?: string; question?: string; subject?: string } = {}):
   Promise<{ executionId: string; tenantId: string; requestMessageId: string }> {
   const tenantId = options.tenantId ?? h.tenantA;
-  const run = (tenant: string, op: (client: TenantQueryable) => Promise<unknown>) => withMessagingContext(h.pools.gateway, { tenantId: tenant }, op as never);
-  const submitted = await submitInvestigation(run as never, readerPrincipal(options.subject), { tenantId, idempotencyKey: randomUUID(),
+  const submitted = await submitInvestigation(boundRunner(h.pools.gateway, readerPrincipal(options.subject)), readerPrincipal(options.subject), { tenantId, idempotencyKey: randomUUID(),
     question: options.question ?? QUESTION });
   const outcome = await withMessagingContext(h.pools.orchestrator, { tenantId }, (client) => startInvestigationInTx(client, {}, {
     tenantId, executionId: submitted.executionId, orchestrator: { spiffeId: SPIFFE.orchestrator, instance: 'test' } }));

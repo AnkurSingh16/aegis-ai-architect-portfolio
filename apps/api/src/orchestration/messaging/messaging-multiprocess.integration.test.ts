@@ -1,6 +1,6 @@
+import { boundRunner } from '../../auth/authority-session.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { withMessagingContext } from './context.js';
 import { submitInvestigation } from '../../investigation/gateway.js';
 import { promisify } from 'node:util';
 import { Pool } from 'pg';
@@ -183,7 +183,7 @@ describe('database restart', () => {
 
 async function startSubmitted(): Promise<string> {
   await h.adminPool.query(`INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ('test-issuer', 'intake-user', $1, 'reader') ON CONFLICT DO NOTHING`, [NORTH]);
-  const submitted = await submitInvestigation((t, op) => withMessagingContext(h.pools.gateway, { tenantId: t }, op as never) as never,
+  const submitted = await submitInvestigation((t, purpose, op) => boundRunner(h.pools.gateway, readerPrincipal('intake-user'))(t, purpose as never, op as never) as never,
     readerPrincipal('intake-user'), { tenantId: NORTH, idempotencyKey: randomUUID(), question: QUESTION });
   return submitted.executionId;
 }

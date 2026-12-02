@@ -7,7 +7,9 @@ import { CaseRepository } from '../storage/cases.js';
 import { createDatabasePool, verifyRuntimeRole } from '../storage/database.js';
 import { resolveFixture } from '../storage/config.js';
 import { migrateDatabase } from '../storage/migrations.js';
+import { provisionFixtureAuthority } from './authority-test-provisioning.js';
 import { withAuthenticatedTransaction } from './transaction.js';
+import { withBoundTransaction } from './authority-session.js';
 import type { VerifiedPrincipal } from './token.js';
 import { provisionMembership } from './memberships.js';
 import type { AnalysisProvider } from '../ai/provider.js';
@@ -33,7 +35,6 @@ const other = `${prefix}|south`;
 const admin = new Pool({ connectionString: adminUrl, max: 1 });
 const pool = createDatabasePool(runtimeUrl, 4);
 // Case storage in fixture mode runs as the restricted aegis_fixture role (migration 020), applied at connection start.
-const fixturePool = new Pool({ connectionString: adminUrl, max: 4, options: '-c role=aegis_fixture' });
 let app: ReturnType<typeof createApp>;
 let analysisProvider: AnalysisProvider;
 let key: Awaited<ReturnType<typeof generateKeyPair>>;
@@ -43,7 +44,7 @@ let errorLog: ReturnType<typeof vi.spyOn>;
 let successLog: ReturnType<typeof vi.spyOn>;
 
 function principal(subject = operator, scopes = ['read:cases', 'write:cases']): VerifiedPrincipal {
-  return { issuer, subject, scopes: new Set(scopes) };
+  return { issuer, subject, scopes: new Set(scopes), expiresAt: 4102444800 };
 }
 async function token(subject = operator, scope = 'read:cases write:cases', extra = {}) {
   return `Bearer ${await new SignJWT({ iss: issuer, aud: audience, sub: subject,
@@ -69,12 +70,13 @@ beforeAll(async () => {
   errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
   successLog = vi.spyOn(console, 'info').mockImplementation(() => {});
   await migrateDatabase(adminUrl, password, ingestionPassword);
+  await provisionFixtureAuthority(adminUrl, [north.tenantId, south.tenantId]);
   await verifyRuntimeRole(pool);
   await membership(operator, north.tenantId, 'operator');
   await membership(reader, north.tenantId, 'reader');
   await membership(other, south.tenantId, 'operator');
-  northId = (await new CaseRepository(fixturePool, north, () => {}).create('SYNTHETIC-LOGIN-001')).id;
-  southId = (await new CaseRepository(fixturePool, south, () => {}).create('SYNTHETIC-BILLING-002')).id;
+  northId = (await new CaseRepository(pool, north, () => {}).create('SYNTHETIC-LOGIN-001')).id;
+  southId = (await new CaseRepository(pool, south, () => {}).create('SYNTHETIC-BILLING-002')).id;
   key = await generateKeyPair('RS256');
   analysisProvider = { analyze: vi.fn(async (stored) => analysisFor(stored.id)) };
   app = createApp({ authConfig: { issuer, audience, databaseUrl: runtimeUrl },
@@ -86,7 +88,7 @@ beforeEach(() => { errorLog?.mockClear(); successLog?.mockClear(); if (analysisP
 afterAll(async () => {
   if (app) await app.close();
   try { await admin.query('DELETE FROM aegis.memberships WHERE issuer = $1 AND subject LIKE $2', [issuer, `${prefix}|%`]); }
-  finally { await Promise.all([fixturePool.end(), pool.end(), admin.end()]); errorLog?.mockRestore(); successLog?.mockRestore(); }
+  finally { await Promise.all([pool.end(), admin.end()]); errorLog?.mockRestore(); successLog?.mockRestore(); }
 });
 
 describe('authenticated HTTP with real PostgreSQL membership authorization', () => {
@@ -146,7 +148,7 @@ describe('authenticated HTTP with real PostgreSQL membership authorization', () 
     expect(created.statusCode).toBe(201); const id = created.json().id as string;
     const updated = await app.inject({ method: 'PATCH', url: `${casePath(north.tenantId, id)}/status`, headers: { authorization }, payload: { status: 'resolved' } });
     expect(updated.statusCode).toBe(200); expect(updated.json()).toMatchObject({ id, status: 'resolved', tenant_id: north.tenantId });
-    expect(await new CaseRepository(fixturePool, north, () => {}).audit(id)).toMatchObject([
+    expect(await new CaseRepository(pool, north, () => {}).audit(id)).toMatchObject([
       { action: 'case.created', new_status: 'open' }, { action: 'case.updated', previous_status: 'open', new_status: 'resolved' },
     ]);
   });
@@ -267,7 +269,7 @@ describe('authenticated HTTP with real PostgreSQL membership authorization', () 
     const update = await app.inject({ method: 'PATCH', url: `${casePath(north.tenantId, southId)}/status`, headers: { authorization }, payload: { status: 'resolved' } });
     expect(read.statusCode).toBe(404); expect(update.statusCode).toBe(404);
     expect(read.json()).toEqual({ error: 'Case not found.' });
-    expect((await new CaseRepository(fixturePool, south, () => {}).read(southId)).status).toBe('open');
+    expect((await new CaseRepository(pool, south, () => {}).read(southId)).status).toBe('open');
   });
 
   it('does not accept tenant authorization from headers, query parameters or request bodies', async () => {
@@ -350,11 +352,19 @@ describe('authenticated Row-Level Security independently enforces membership', (
     }
   });
 
-  it('keeps memberships SELECT-only and visible solely to the matching verified identity', async () => {
+  it('shows a verified identity only its own membership in its bound tenant (signed authority, positive control)', async () => {
+    const rows = await withBoundTransaction(pool, { issuer, subject: reader, scopes: new Set(['read:cases']), expiresAt: 4102444800 },
+      north.tenantId, 'case_read', async (client) => (await client.query('SELECT issuer,subject,tenant_id,role FROM aegis.memberships')).rows);
+    expect(rows).toEqual([{ issuer, subject: reader, tenant_id: north.tenantId, role: 'reader' }]);
+  });
+
+  it('shows no membership row to raw session settings alone (negative control)', async () => {
     await rawContext({ mode: 'authenticated', issuer, subject: reader }, async (client) => {
-      const memberships = await client.query('SELECT issuer,subject,tenant_id,role FROM aegis.memberships');
-      expect(memberships.rows).toEqual([{ issuer, subject: reader, tenant_id: north.tenantId, role: 'reader' }]);
+      expect((await client.query('SELECT issuer,subject,tenant_id,role FROM aegis.memberships')).rows).toEqual([]);
     });
+  });
+
+  it('keeps memberships SELECT-only for the runtime login', async () => {
     for (const sql of [
       'INSERT INTO aegis.memberships(issuer,subject,tenant_id,role) VALUES($1,$2,$3,\'operator\')',
       'UPDATE aegis.memberships SET role=\'operator\' WHERE issuer=$1 AND subject=$2 AND tenant_id=$3',
@@ -367,8 +377,14 @@ describe('authenticated Row-Level Security independently enforces membership', (
     await expect(rawContext({ mode: 'authenticated', issuer, subject: reader }, (client) => client.query(
       'INSERT INTO aegis.support_cases(tenant_id,synthetic_case_id) VALUES($1,$2)', [north.tenantId, 'SYNTHETIC-LOGIN-001'])))
       .rejects.toMatchObject({ code: '42501' });
+    // RLS filters the target row out of an UPDATE rather than raising an error. The security expectation is that NOTHING changes:
+    // zero rows affected, the stored status unchanged, and no audit row written.
+    const before = (await admin.query<{ status: string }>('SELECT status FROM aegis.support_cases WHERE id=$1', [northId])).rows[0].status;
+    const auditBefore = (await admin.query('SELECT count(*)::int AS n FROM aegis.audit_events WHERE case_id=$1', [northId])).rows[0].n;
     await expect(rawContext({ mode: 'authenticated', issuer, subject: reader }, (client) => client.query(
-      'UPDATE aegis.support_cases SET status=\'resolved\' WHERE id=$1', [northId]))).rejects.toMatchObject({ code: '42501' });
+      'UPDATE aegis.support_cases SET status=\'resolved\' WHERE id=$1', [northId]))).resolves.toMatchObject({ rowCount: 0 });
+    expect((await admin.query<{ status: string }>('SELECT status FROM aegis.support_cases WHERE id=$1', [northId])).rows[0].status).toBe(before);
+    expect((await admin.query('SELECT count(*)::int AS n FROM aegis.audit_events WHERE case_id=$1', [northId])).rows[0].n).toBe(auditBefore);
     await rawContext({ mode: 'authenticated', issuer, subject: operator }, async (client) => {
       expect((await client.query('SELECT * FROM aegis.support_cases WHERE id=$1', [southId])).rows).toEqual([]);
       expect((await client.query('SELECT * FROM aegis.audit_events WHERE case_id=$1', [southId])).rows).toEqual([]);

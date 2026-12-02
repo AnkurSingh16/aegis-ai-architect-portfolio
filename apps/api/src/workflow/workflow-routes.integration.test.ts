@@ -7,7 +7,8 @@ import { migrateDatabase } from '../storage/migrations.js';
 import { AuthorizationError, type VerifiedPrincipal } from '../auth/token.js';
 import { registerProtectedWorkflowRoutes } from './workflow-routes.js';
 import { createDurableStore } from './durable-store.js';
-import type { TenantQueryable } from '../security/tool-approval-store.js';
+import { authorisedRunner } from '../auth/authority-session.js';
+import { revokeWorkflowMember } from './workflow-test-authority.js';
 import { runDurableAttempt } from './durable-driver.js';
 import { createTestAuthentication } from '../auth/test-authentication.js';
 import { createWorkflowMetrics } from './workflow-metrics.js';
@@ -49,36 +50,36 @@ const post = (tenant: string, headers: Record<string, string>, body: unknown) =>
 const get = (tenant: string, path: string, authorization: string, headers: Record<string, string> = {}) =>
   app.inject({ method: 'GET', url: `/api/tenants/${tenant}/workflows/${path}`, headers: { authorization, ...headers } });
 
-// Same tenant-scoped transaction as the route, used here only to drive a failure through the durable store.
-const runTenant = async <T>(tenantId: string, operation: (client: TenantQueryable) => Promise<T>): Promise<T> => {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query("SELECT set_config('aegis.tenant_id', $1, true)", [tenantId]);
-    const result = await operation(client as unknown as TenantQueryable);
-    await client.query('COMMIT');
-    return result;
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
-    throw error;
-  } finally {
-    client.release();
-  }
-};
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** A store bound to one verified member, as the route builds it. Only the starter can drive an execution; times are the database's. */
+const storeFor = (principal: VerifiedPrincipal) => createDurableStore(authorisedRunner(pool, principal));
+let southPrincipal: VerifiedPrincipal;
 
-/** Creates one execution and drives it to 'failed' through the store, the only path that can reach that state. */
-async function createFailedExecution(tenantId: string): Promise<string> {
-  const store = createDurableStore(runTenant);
+/**
+ * Drives one execution, as its starter, through `attempts` attempts and leaves it 'failed'. This goes through the store's legal
+ * transitions (the database refuses anything else): each attempt is claimed, started, and either scheduled for retry or failed.
+ */
+async function failedExecution(tenantId: string, starter: VerifiedPrincipal, attempts: number, lastErrorClass: 'permanent' | 'retryable'): Promise<string> {
+  const store = storeFor(starter);
   const { executionId } = await store.createExecution(tenantId, key(), 3);
-  const now = new Date();
-  const claimed = await store.claim(executionId, tenantId, 'test-owner', now, new Date(now.getTime() + 30_000));
-  if (!claimed) throw new Error('test execution was not claimable');
-  await store.transition({
-    executionId, tenantId, owner: 'test-owner', expectedVersion: claimed.version, state: 'failed', attempts: 1,
-    nextAttemptAt: null, lastErrorClass: 'permanent', keepLease: false, leaseExpiresAt: now, now,
-  });
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const now = await store.databaseNow(tenantId);
+    const leaseExpiresAt = new Date(now.getTime() + 30_000);
+    const claimed = await store.claim(executionId, tenantId, 'test-owner', now, leaseExpiresAt);
+    if (!claimed) throw new Error('test execution was not claimable');
+    const running = await store.transition({ executionId, tenantId, owner: 'test-owner', expectedVersion: claimed.version, state: 'running',
+      attempts: attempt, nextAttemptAt: null, lastErrorClass: null, keepLease: true, leaseExpiresAt, now });
+    const last = attempt === attempts;
+    await store.transition({ executionId, tenantId, owner: 'test-owner', expectedVersion: running, state: last ? 'failed' : 'retry_wait',
+      attempts: attempt, nextAttemptAt: last ? null : now, lastErrorClass: last ? lastErrorClass : 'retryable', keepLease: false, leaseExpiresAt,
+      now: await store.databaseNow(tenantId) });
+  }
   return executionId;
 }
+
+/** Creates one execution and drives it to 'failed' (one permanent attempt), the only path that can reach that state. */
+const createFailedExecution = (tenantId: string, starter?: VerifiedPrincipal) =>
+  failedExecution(tenantId, starter ?? (tenantId === tenantSouth ? southPrincipal : readerPrincipal), 1, 'permanent');
 
 let auth: Awaited<ReturnType<typeof createTestAuthentication>>;
 
@@ -94,6 +95,10 @@ beforeAll(async () => {
   await admin.query("INSERT INTO aegis.tenants (id, name) VALUES ($1, 'Synthetic North'), ($2, 'Synthetic South')", [tenantNorth, tenantSouth]);
   await admin.query("INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ($1, $2, $3, 'reader')", [issuer, readerSubject, tenantNorth]);
   await admin.query("INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ($1, $2, $3, 'operator')", [issuer, operatorSubject, tenantNorth]);
+  // A South member exists only to start executions through the store, so South has dead letters that North must not see.
+  const southSubject = `south-${randomUUID()}`;
+  southPrincipal = await auth.principal(southSubject, ['read:cases']);
+  await admin.query("INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ($1, $2, $3, 'reader')", [issuer, southSubject, tenantSouth]);
   app = Fastify();
   await app.register(async (scoped) => registerProtectedWorkflowRoutes(scoped, pool, verify));
   await app.ready();
@@ -152,6 +157,14 @@ describe('POST /api/tenants/:tenantId/workflows/triage', () => {
     expect(b.executionId).toBe(a.executionId);
     expect(b.outcome).toBe('not_claimable');
     expect(b.output).toBeUndefined();
+  });
+
+  it('answers 409 to another principal that reuses the key, without naming the execution', async () => {
+    const idKey = key();
+    const first = (await post(tenantNorth, { authorization: 'Bearer reader', 'idempotency-key': idKey }, { caseId: 'SYNTHETIC-BILLING-002' })).json() as { executionId: string };
+    const intruder = await post(tenantNorth, { authorization: 'Bearer operator', 'idempotency-key': idKey }, { caseId: 'SYNTHETIC-BILLING-002' });
+    expect(intruder.statusCode).toBe(409);
+    expect(intruder.body).not.toContain(first.executionId);
   });
 });
 
@@ -280,18 +293,7 @@ describe('correlation ids', () => {
 });
 
 /** Drives one execution to 'failed' with its whole attempt budget used, the usual shape of a dead letter. */
-async function createExhaustedExecution(tenantId: string): Promise<string> {
-  const store = createDurableStore(runTenant);
-  const { executionId } = await store.createExecution(tenantId, key(), 3);
-  const now = new Date();
-  const claimed = await store.claim(executionId, tenantId, 'test-owner', now, new Date(now.getTime() + 30_000));
-  if (!claimed) throw new Error('test execution was not claimable');
-  await store.transition({
-    executionId, tenantId, owner: 'test-owner', expectedVersion: claimed.version, state: 'failed', attempts: 3,
-    nextAttemptAt: null, lastErrorClass: 'retryable', keepLease: false, leaseExpiresAt: now, now,
-  });
-  return executionId;
-}
+const createExhaustedExecution = (tenantId: string) => failedExecution(tenantId, readerPrincipal, 3, 'retryable');
 
 describe('POST /api/tenants/:tenantId/workflows/dead-letters/:executionId/requeue', () => {
   const requeue = (tenant: string, executionId: string, authorization: string, body: unknown, headers: Record<string, string> = {}) =>
@@ -314,7 +316,8 @@ describe('POST /api/tenants/:tenantId/workflows/dead-letters/:executionId/requeu
     const executionId = await createFailedExecution(tenantNorth);
     const first = await requeue(tenantNorth, executionId, 'Bearer operator', { reason: 'Upstream fixed, retry it' });
     expect(first.statusCode).toBe(200);
-    expect(first.json()).toMatchObject({ executionId, state: 'retry_wait', attempts: 1 });
+    // The operator does not take over the execution: the initiating principal must resubmit the key to run it.
+    expect(first.json()).toMatchObject({ executionId, state: 'retry_wait', attempts: 1, resumeBy: 'initiating_principal' });
 
     const audit = await admin.query<{ actor: string; reason: string }>(
       "SELECT actor, reason FROM aegis.workflow_checkpoints WHERE execution_id = $1 AND state = 'retry_wait'", [executionId]);
@@ -331,10 +334,14 @@ describe('POST /api/tenants/:tenantId/workflows/dead-letters/:executionId/requeu
     const executionId = await createExhaustedExecution(tenantNorth);
     expect((await requeue(tenantNorth, executionId, 'Bearer operator', { reason: 'Vendor outage is over' })).statusCode).toBe(200);
 
-    const store = createDurableStore(runTenant);
+    // The retry is driven by the initiating principal (the reader that started it), never by the operator who requeued it. The
+    // requeue time is the application's clock, so let it pass before the database-time claim.
+    await sleep(100);
+    const store = storeFor(readerPrincipal);
     const outcome = await runDurableAttempt({
       store, executionId, tenantId: tenantNorth, owner: 'operator-test-owner',
       policy: { maxAttempts: 3, baseDelayMs: 1000, maxDelayMs: 8000 }, leaseMs: 30_000, timeoutMs: 5_000, clock: () => new Date(),
+      databaseTime: (tenant) => store.databaseNow(tenant),
       step: async () => { throw new Error('still failing'); },
     });
     expect(outcome).toMatchObject({ status: 'failed', attempt: 4 });
@@ -342,6 +349,19 @@ describe('POST /api/tenants/:tenantId/workflows/dead-letters/:executionId/requeu
 
   it('returns 404 for an unknown execution', async () => {
     expect((await requeue(tenantNorth, randomUUID(), 'Bearer operator', { reason: 'retry' })).statusCode).toBe(404);
+  });
+
+  it('refuses with 409 and names the resume path, not an identity, when the initiating principal is no longer a member', async () => {
+    const leaverSubject = `leaver-${randomUUID()}`;
+    const leaver = await auth.principal(leaverSubject, ['read:cases']);
+    await admin.query("INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES ($1, $2, $3, 'reader')", [issuer, leaverSubject, tenantNorth]);
+    const executionId = await createFailedExecution(tenantNorth, leaver);
+    await revokeWorkflowMember(admin, leaver, tenantNorth);
+    const response = await requeue(tenantNorth, executionId, 'Bearer operator', { reason: 'retry' });
+    expect(response.statusCode).toBe(409);
+    expect(JSON.stringify(response.json())).not.toContain(leaverSubject);
+    // Nothing moved: the execution is still a dead letter.
+    expect((await admin.query<{ state: string }>('SELECT state FROM aegis.workflow_executions WHERE execution_id = $1', [executionId])).rows[0]!.state).toBe('failed');
   });
 });
 

@@ -7,8 +7,9 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Pool } from 'pg';
 import { CaseRepository } from './cases.js';
 import { resolveFixture } from './config.js';
-import { createDatabasePool, verifyRuntimeRole, withTenantTransaction } from './database.js';
+import { createDatabasePool, verifyRuntimeRole, withSignedFixtureTransaction, withTenantTransaction } from './database.js';
 import { migrateDatabase, migrationsDirectory } from './migrations.js';
+import { provisionFixtureAuthority } from '../auth/authority-test-provisioning.js';
 import { withAuthenticatedTransaction } from '../auth/transaction.js';
 import type { VerifiedPrincipal } from '../auth/token.js';
 
@@ -39,8 +40,8 @@ function createFixturePool(max: number): Pool {
 const fixturePool = createFixturePool(4);
 const fixtureSingle = createFixturePool(1);
 const admin = new Pool({ connectionString: adminUrl, max: 1 });
-const a = new CaseRepository(fixturePool, north, log);
-const b = new CaseRepository(fixturePool, south, log);
+const a = new CaseRepository(pool, north, log);
+const b = new CaseRepository(pool, south, log);
 let northId: string;
 let southId: string;
 const documentIssuer = 'https://synthetic-docs.auth0.example/';
@@ -64,7 +65,7 @@ const chunks = {
 };
 
 function documentPrincipal(subject: string): VerifiedPrincipal {
-  return { issuer: documentIssuer, subject, scopes: new Set(['read:cases']) };
+  return { issuer: documentIssuer, subject, scopes: new Set(['read:cases']), expiresAt: 4102444800 };
 }
 
 async function rawDocumentContext(context: { mode?: string; issuer?: string; subject?: string; tenant?: string },
@@ -81,6 +82,7 @@ async function rawDocumentContext(context: { mode?: string; issuer?: string; sub
 
 beforeAll(async () => {
   await migrateDatabase(adminUrl, password, ingestionPassword);
+  await provisionFixtureAuthority(adminUrl, [north.tenantId, south.tenantId]);
   await verifyRuntimeRole(pool);
   await admin.query(`INSERT INTO aegis.memberships (issuer, subject, tenant_id, role) VALUES
     ($1,$2,$3,'reader'), ($1,$4,$5,'reader')`,
@@ -179,6 +181,27 @@ describe('real PostgreSQL persistence and role boundary', () => {
     }
   });
 
+  it('accepts the least-privilege runtime role and refuses each elevated embedding privilege, restoring the state afterwards', async () => {
+    // Migrations 031 and 032: the runtime role has no direct embedding write, no helper gate execution and no PUBLIC operation grant.
+    const elevations = [
+      ['GRANT INSERT (embedding) ON aegis.chunk_embeddings TO aegis_app', 'REVOKE INSERT (embedding) ON aegis.chunk_embeddings FROM aegis_app'],
+      ['GRANT EXECUTE ON FUNCTION aegis_authority.embeddable_chunk(uuid, uuid) TO aegis_app',
+        'REVOKE EXECUTE ON FUNCTION aegis_authority.embeddable_chunk(uuid, uuid) FROM aegis_app'],
+      ['GRANT EXECUTE ON FUNCTION aegis_authority.store_chunk_embedding(uuid, uuid, text, text, text) TO PUBLIC',
+        'REVOKE EXECUTE ON FUNCTION aegis_authority.store_chunk_embedding(uuid, uuid, text, text, text) FROM PUBLIC'],
+    ] as const;
+    await expect(verifyRuntimeRole(pool)).resolves.toBeUndefined();
+    for (const [grant, revoke] of elevations) {
+      try {
+        await admin.query(grant);
+        await expect(verifyRuntimeRole(pool)).rejects.toThrow('Unsafe application database role or schema.');
+      } finally {
+        await admin.query(revoke);
+      }
+      await expect(verifyRuntimeRole(pool)).resolves.toBeUndefined();
+    }
+  });
+
   it('rejects runtime-role membership whether aegis_app inherits a role or other roles inherit aegis_app', async () => {
     const probeRole = `aegis_m4_role_probe_${randomUUID().replaceAll('-', '')}`;
     await admin.query(`CREATE ROLE ${probeRole} NOLOGIN`);
@@ -201,7 +224,7 @@ describe('real PostgreSQL persistence and role boundary', () => {
   it('persists synthetic cases across independent pools and retains deterministic triage', async () => {
     const updated = await a.update(northId, 'in_progress');
     expect(updated).toMatchObject({ id: northId, tenant_id: north.tenantId, status: 'in_progress' });
-    const anotherPool = createFixturePool(1);
+    const anotherPool = createDatabasePool(runtimeUrl, 1);
     try {
       expect(await new CaseRepository(anotherPool, north, log).read(northId)).toMatchObject({ status: 'in_progress' });
       expect(await a.triage(northId)).toMatchObject({ mode: 'synthetic-mock', caseId: 'SYNTHETIC-LOGIN-001' });
@@ -271,12 +294,18 @@ describe('default-deny tenant isolation in real SQL', () => {
       await expect(a.read(value)).rejects.toMatchObject({ code: 'invalid_input' });
       await expect(a.update(northId, value)).rejects.toMatchObject({ code: 'invalid_input' });
     }
-    await expect(withTenantTransaction(fixturePool, north, (client) => client.query(
+    // Authority is established first (signed fixture operator). The database's own CHECK constraints are then the refusal under test.
+    await expect(withSignedFixtureTransaction(pool, north, 'case_write', (client) => client.query(
       'INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, $2)', [north.tenantId, 'arbitrary-input'])))
       .rejects.toMatchObject({ code: '23514' });
-    await expect(withTenantTransaction(fixturePool, north, (client) => client.query(
+    await expect(withSignedFixtureTransaction(pool, north, 'case_write', (client) => client.query(
       'UPDATE aegis.support_cases SET status = $1 WHERE id = $2', ['invalid', northId])))
       .rejects.toMatchObject({ code: '23514' });
+    // Authority denial is a separate assertion: the same malformed write without any authority is refused by the database, not by a CHECK.
+    await expect(pool.connect().then(async (client) => {
+      try { await client.query('BEGIN'); await client.query('INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, $2)', [north.tenantId, 'SYNTHETIC-LOGIN-001']); }
+      finally { await client.query('ROLLBACK').catch(() => undefined); client.release(); }
+    })).rejects.toMatchObject({ code: '42501' });
   });
 
   it('clears context after commit and rollback on the same pooled connection', async () => {
@@ -297,19 +326,25 @@ describe('default-deny tenant isolation in real SQL', () => {
       await client.query('SELECT * FROM aegis.support_cases');
     })).rejects.toMatchObject({ code: '22P02' });
     expect((await single.query('SELECT * FROM aegis.tenants')).rows).toEqual([]);
-    expect(await new CaseRepository(fixtureSingle, south, log).read(southId)).toMatchObject({ tenant_id: south.tenantId });
+    expect(await new CaseRepository(single, south, log).read(southId)).toMatchObject({ tenant_id: south.tenantId });
   });
 
   it('rolls back case creation, update and audit records together', async () => {
     let rolledBackId: string | undefined;
     const before = await a.audit(northId);
     const original = await a.read(northId);
-    await expect(withTenantTransaction(fixturePool, north, async (client) => {
+    await expect(withSignedFixtureTransaction(pool, north, 'case_write', async (client) => {
       rolledBackId = (await client.query('INSERT INTO aegis.support_cases (tenant_id, synthetic_case_id) VALUES ($1, $2) RETURNING id',
         [north.tenantId, 'SYNTHETIC-LOGIN-001'])).rows[0].id;
       await client.query('UPDATE aegis.support_cases SET status = \'resolved\' WHERE id = $1', [northId]);
+      // The mutations happened inside this transaction before the forced rollback: they are visible to it.
+      expect((await client.query<{ status: string }>('SELECT status FROM aegis.support_cases WHERE id = $1', [northId])).rows[0].status).toBe('resolved');
+      expect((await client.query('SELECT 1 FROM aegis.audit_events WHERE case_id = $1', [rolledBackId])).rowCount).toBe(1);
       throw new Error('rollback requested');
     })).rejects.toThrow('rollback requested');
+    // Independent check through the administrator: neither the case nor its audit row survives the rollback.
+    expect((await admin.query('SELECT count(*)::int AS n FROM aegis.support_cases WHERE id = $1', [rolledBackId])).rows[0].n).toBe(0);
+    expect((await admin.query('SELECT count(*)::int AS n FROM aegis.audit_events WHERE case_id = $1', [rolledBackId])).rows[0].n).toBe(0);
     await expect(a.read(rolledBackId)).rejects.toMatchObject({ code: 'not_found' });
     expect(await a.audit(rolledBackId)).toEqual([]);
     expect(await a.audit(northId)).toEqual(before);
@@ -380,11 +415,20 @@ describe('tenant-owned document and chunk storage', () => {
   });
 
   it('makes membership revocation effective for new snapshots while preserving an in-flight snapshot', async () => {
+    // The North tenant holds the whole synthetic catalogue and other suites' documents, so the assertion is about snapshot semantics, not cardinality.
+    const visibleDocuments = async (client: { query: (sql: string) => Promise<{ rows: Array<{ id: string; tenant_id: string }> }> }) =>
+      (await client.query('SELECT id, tenant_id FROM aegis.documents ORDER BY id')).rows;
     try {
       await withAuthenticatedTransaction(pool, northPrincipal, north.tenantId, 'read:cases', async (client) => {
-        await admin.query('DELETE FROM aegis.memberships WHERE issuer = $1 AND subject = $2',
-          [documentIssuer, documentNorthSubject]);
-        expect((await client.query('SELECT id FROM aegis.documents')).rows).toEqual([{ id: documents.north.id }]);
+        const before = await visibleDocuments(client);
+        // Tenant isolation holds before revocation: the test-owned North document is visible, and no foreign-tenant document is.
+        expect(before.map((row) => row.id)).toContain(documents.north.id);
+        expect(before.every((row) => row.tenant_id === north.tenantId)).toBe(true);
+        expect(before.map((row) => row.id)).not.toContain(documents.south.id);
+        // Revocation is committed by a separate administrative statement while this snapshot is open.
+        await admin.query('DELETE FROM aegis.memberships WHERE issuer = $1 AND subject = $2', [documentIssuer, documentNorthSubject]);
+        // The repeatable-read snapshot of the in-flight transaction is unchanged by the committed revocation.
+        expect(await visibleDocuments(client)).toEqual(before);
       });
       await expect(withAuthenticatedTransaction(pool, northPrincipal, north.tenantId, 'read:cases', async (client) =>
         client.query('SELECT id FROM aegis.documents'))).rejects.toMatchObject({ status: 403 });

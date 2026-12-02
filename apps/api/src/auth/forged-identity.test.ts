@@ -54,7 +54,7 @@ describe('forged identities are refused at the authentication layer', () => {
   });
 
   it('does not treat a principal-shaped literal as authenticated', () => {
-    const literal = { issuer: TEST_ISSUER, subject: 'admin', scopes: new Set(['read:cases', 'write:cases']) };
+    const literal = { issuer: TEST_ISSUER, subject: 'admin', scopes: new Set(['read:cases', 'write:cases']), expiresAt: 4102444800 };
     expect(isAuthenticatedPrincipal(literal)).toBe(false);
     expect(isAuthenticatedPrincipal({ ...literal })).toBe(false);
   });

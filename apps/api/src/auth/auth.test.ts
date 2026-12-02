@@ -11,6 +11,28 @@ import type { AnalysisProvider } from '../ai/provider.js';
 import type { AnalysisResult } from '../ai/analysis.js';
 import { GroundedAnalysisFailureError, type GroundedAnalysisProvider } from '../ai/grounded-analysis.js';
 
+// TEST ONLY: a random signing environment and a responder that answers the transaction-binding queries, so the mocked connection can
+// exercise the authority path. The assertion itself is produced by the real signer.
+import { randomBytes as authorityRandomBytes } from 'node:crypto';
+process.env.AEGIS_AUTHORITY_KEY_ID = 'unit-app-1';
+process.env.AEGIS_AUTHORITY_KEY = authorityRandomBytes(32).toString('base64');
+process.env.AEGIS_AUTHORITY_AUDIENCE = 'aegis-unit-database';
+process.env.AEGIS_FIXTURE_AUTHORITY_KEY_ID = 'unit-fixture-1';
+process.env.AEGIS_FIXTURE_AUTHORITY_KEY = authorityRandomBytes(32).toString('base64');
+process.env.AEGIS_FIXTURE_AUTHORITY_AUDIENCE = 'aegis-unit-database';
+
+const BIND_ROW = { txid: '7', pid: 4242, now: String(Math.floor(Date.now() / 1000)), login: 'aegis_app', current: 'aegis_app' };
+/** Answers the binding, assertion-setting and login queries; every other statement is delegated to the scripted responder. */
+function authorityAware<A extends unknown[]>(next: (sql: string, ...args: A) => Promise<{ rows: unknown[] }>) {
+  return async (sql: string, ...args: A) => {
+    if (sql.includes('pg_current_xact_id')) return { rows: [BIND_ROW] };
+    if (sql.includes("'aegis.assertion'")) return { rows: [] };
+    if (sql.includes('current_user::text')) return { rows: [BIND_ROW] };
+    return next(sql, ...args);
+  };
+}
+
+
 const issuer = 'https://synthetic.auth0.example/';
 const audience = 'https://aegis.synthetic.example/api';
 const tenant = '10000000-0000-4000-8000-000000000001';
@@ -127,7 +149,7 @@ describe('authentication configuration', () => {
 describe('JWT validation with generated local signing keys', () => {
   it('accepts a signed API access token and parses exact space-delimited scopes', async () => {
     const principal = await createTokenVerifier(config, resolver)(await bearer());
-    expect(principal).toEqual({ issuer, subject: 'synthetic|reader', scopes: new Set(['read:cases', 'write:cases']) });
+    expect(principal).toEqual({ issuer, subject: 'synthetic|reader', scopes: new Set(['read:cases', 'write:cases']), expiresAt: expect.any(Number) });
     expect(() => requireScope(principal, 'read:cases')).not.toThrow();
   });
   it.each([undefined, '', 'Basic secret', 'Bearer', 'Bearer a.b', 'Bearer a.b.c extra', 'Bearer  a.b.c',
@@ -196,10 +218,18 @@ describe('JWT validation with generated local signing keys', () => {
   });
 });
 
+/** Wraps a scripted mock so that every implementation a test installs still answers the binding queries first. */
+function withAuthorityAnswers(mock: ReturnType<typeof vi.fn>) {
+  const install = mock.mockImplementation.bind(mock);
+  (mock as unknown as { mockImplementation: (impl: (...args: unknown[]) => unknown) => unknown }).mockImplementation =
+    (impl) => install(authorityAware(impl as (sql: string) => Promise<{ rows: unknown[] }>));
+  return mock;
+}
+
 function fakePool(role = 'operator', caseRows: Array<Record<string, unknown>> | undefined = undefined) {
   const stored = { id, tenant_id: tenant, synthetic_case_id: 'SYNTHETIC-LOGIN-001', status: 'open' };
-  const query = vi.fn(async (sql: string) => ({ rows: sql.includes('FROM aegis.memberships') ? (role ? [{ role }] : [])
-    : sql.includes('SELECT *') ? (caseRows ?? [stored]) : sql.includes('RETURNING') ? [stored] : [] }));
+  const query = withAuthorityAnswers(vi.fn(authorityAware(async (sql: string) => ({ rows: sql.includes('bound_grant') ? (role ? [{ role }] : [])
+    : sql.includes('SELECT *') ? (caseRows ?? [stored]) : sql.includes('RETURNING') ? [stored] : [] }))));
   const release = vi.fn();
   const client = { query, release } as unknown as PoolClient;
   const connect = vi.fn().mockResolvedValue(client);
@@ -207,7 +237,7 @@ function fakePool(role = 'operator', caseRows: Array<Record<string, unknown>> | 
   const verifyQuery = vi.fn().mockResolvedValue({ rows: [{ safe: true }] });
   return { pool: { connect, end, query: verifyQuery } as unknown as Pool, query, release, connect, end, verifyQuery };
 }
-const principal: VerifiedPrincipal = { issuer, subject: 'synthetic|reader', scopes: new Set(['read:cases', 'write:cases']) };
+const principal: VerifiedPrincipal = { issuer, subject: 'synthetic|reader', scopes: new Set(['read:cases', 'write:cases']), expiresAt: 4102444800 };
 function appFor(pool: Pool, analysisProvider?: AnalysisProvider) { const app = createApp({ authConfig: config,
   testDependencies: { keyResolver: resolver, pool, analysisProvider } }); apps.push(app); return app; }
 
@@ -232,14 +262,16 @@ describe('authorization transaction boundaries', () => {
     const { pool, query, release } = fakePool();
     expect(await withAuthenticatedTransaction(pool, principal, tenant, 'read:cases', async () => 'safe')).toBe('safe');
     expect(query.mock.calls[0][0]).toBe('BEGIN ISOLATION LEVEL REPEATABLE READ');
-    expect(query.mock.calls[1]).toEqual([expect.stringContaining("'authenticated'"), [issuer, principal.subject]]);
-    expect(query.mock.calls[2]).toEqual([expect.stringContaining('SELECT role'), [issuer, principal.subject, tenant]]);
-    expect(query.mock.calls[3]).toEqual([expect.stringContaining("'aegis.tenant_id'"), [tenant]]);
+    expect(String(query.mock.calls[1][0])).toContain('pg_current_xact_id');
+    expect(query.mock.calls[2]).toEqual([expect.stringContaining("'aegis.assertion'"), [expect.any(String)]]);
+    expect(query.mock.calls[3]).toEqual([expect.stringContaining('bound_grant'), ['case_read']]);
+    // B1.6: the authenticated transaction no longer writes the raw tenant setting. Authority comes only from the verified grant.
+    expect(query.mock.calls.some(([sql]) => String(sql).includes('aegis.tenant_id'))).toBe(false);
     expect(query).toHaveBeenLastCalledWith('COMMIT'); expect(release).toHaveBeenCalledWith(false);
   });
   it('rejects insufficient scope before acquiring a database connection', async () => {
     const { pool, connect } = fakePool();
-    await expect(withAuthenticatedTransaction(pool, { ...principal, scopes: new Set() }, tenant, 'read:cases', async () => null))
+    await expect(withAuthenticatedTransaction(pool, { ...principal, scopes: new Set(), expiresAt: 4102444800 }, tenant, 'read:cases', async () => null))
       .rejects.toMatchObject({ status: 403 });
     expect(connect).not.toHaveBeenCalled();
   });
@@ -295,7 +327,7 @@ describe('protected HTTP routes', () => {
   });
   it('returns neutral404 for an inaccessible case within an authorized tenant', async () => {
     const { pool, query } = fakePool();
-    query.mockImplementation(async (sql: string) => ({ rows: sql.includes('FROM aegis.memberships') ? [{ role: 'operator' }] : [] }));
+    query.mockImplementation(async (sql: string) => ({ rows: sql.includes('bound_grant') ? [{ role: 'operator' }] : [] }));
     const reply = await appFor(pool).inject({ url: `/api/tenants/${tenant}/cases/${id}`, headers: { authorization: await bearer() } });
     expect(reply.statusCode).toBe(404); expect(reply.json()).toEqual({ error: 'Case not found.' });
   });
@@ -466,7 +498,7 @@ describe('authenticated grounded document analysis boundary', () => {
     const fixture = fakePool();
     const chunkId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     fixture.query.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM aegis.memberships')) return { rows: [{ role: 'reader' }] };
+      if (sql.includes('bound_grant')) return { rows: [{ role: 'reader' }] };
       if (sql.includes('SELECT *')) return { rows: [{ id, tenant_id: tenant, synthetic_case_id: 'SYNTHETIC-LOGIN-001', status: 'open',
         created_at: new Date('2026-01-01T00:00:00Z'), updated_at: new Date('2026-01-01T00:00:00Z') }] };
       if (sql.includes('WITH parsed')) return { rows: [{ chunk_id: chunkId, source_identity: 'SYNTHETIC-NORTH-LOGIN', document_version: 1,
@@ -499,7 +531,7 @@ describe('authenticated grounded document analysis boundary', () => {
     const fixture = fakePool();
     const chunkId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     fixture.query.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM aegis.memberships')) return { rows: [{ role: 'reader' }] };
+      if (sql.includes('bound_grant')) return { rows: [{ role: 'reader' }] };
       if (sql.includes('SELECT *')) return { rows: [{ id, tenant_id: tenant, synthetic_case_id: 'SYNTHETIC-LOGIN-001', status: 'open',
         created_at: new Date('2026-01-01T00:00:00Z'), updated_at: new Date('2026-01-01T00:00:00Z') }] };
       if (sql.includes('WITH parsed')) return { rows: [{ chunk_id: chunkId, source_identity: 'SYNTHETIC-NORTH-LOGIN', document_version: 1,
@@ -528,7 +560,7 @@ describe('authenticated grounded document analysis boundary', () => {
 
   it('returns a safe abstention without inference when retrieval is empty', async () => {
     const fixture = fakePool();
-    fixture.query.mockImplementation(async (sql: string) => sql.includes('FROM aegis.memberships') ? { rows: [{ role: 'reader' }] }
+    fixture.query.mockImplementation(async (sql: string) => sql.includes('bound_grant') ? { rows: [{ role: 'reader' }] }
       : sql.includes('SELECT *') ? { rows: [{ id, tenant_id: tenant, synthetic_case_id: 'SYNTHETIC-LOGIN-001', status: 'open',
         created_at: new Date(), updated_at: new Date() }] } : { rows: [] });
     const analyze = vi.fn();
@@ -560,7 +592,7 @@ describe('authenticated grounded document analysis boundary', () => {
       headers: { authorization: await bearer(claims({ scope: 'write:cases' })) } })).statusCode).toBe(403);
     fixture.query.mockImplementation(async () => ({ rows: [] }));
     expect((await app.inject({ method: 'POST', url: path, headers: { authorization: await bearer() } })).statusCode).toBe(403);
-    fixture.query.mockImplementation(async (sql: string) => sql.includes('FROM aegis.memberships') ? { rows: [{ role: 'reader' }] } : { rows: [] });
+    fixture.query.mockImplementation(async (sql: string) => sql.includes('bound_grant') ? { rows: [{ role: 'reader' }] } : { rows: [] });
     const disabled = await app.inject({ method: 'POST', url: path, headers: { authorization: await bearer() } });
     expect(disabled.statusCode).toBe(503);
     expect(disabled.json()).toMatchObject({ code: 'ai_analysis_disabled' });
@@ -569,7 +601,7 @@ describe('authenticated grounded document analysis boundary', () => {
 
   it('uses fixed safe outcome codes for provider and validation failure without exposing diagnostics', async () => {
     const fixture = fakePool();
-    fixture.query.mockImplementation(async (sql: string) => sql.includes('FROM aegis.memberships') ? { rows: [{ role: 'reader' }] }
+    fixture.query.mockImplementation(async (sql: string) => sql.includes('bound_grant') ? { rows: [{ role: 'reader' }] }
       : sql.includes('SELECT *') ? { rows: [{ id, tenant_id: tenant, synthetic_case_id: 'SYNTHETIC-LOGIN-001', status: 'open',
         created_at: new Date(), updated_at: new Date() }] }
         : sql.includes('WITH parsed') ? { rows: [{ chunk_id: randomUUID(), source_identity: 'SYNTHETIC-NORTH-LOGIN', document_version: 1,

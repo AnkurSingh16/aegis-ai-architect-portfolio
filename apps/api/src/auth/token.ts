@@ -63,7 +63,8 @@ export class AuthorizationError extends Error {
 }
 /** observe:metrics is a dedicated operator permission for process metrics. It is not granted by read or write. */
 export type Permission = 'read:cases' | 'write:cases' | 'observe:metrics';
-export interface VerifiedPrincipal { issuer: string; subject: string; scopes: ReadonlySet<string> }
+/** expiresAt is the verified token's exp claim (epoch seconds): an authority assertion never outlives it. */
+export interface VerifiedPrincipal { issuer: string; subject: string; scopes: ReadonlySet<string>; expiresAt: number }
 export type VerifyToken = (authorization: string | undefined) => Promise<VerifiedPrincipal>;
 
 /**
@@ -106,6 +107,7 @@ export function createTokenVerifier(config: Pick<AuthConfig, 'issuer' | 'audienc
         || !/^[A-Za-z0-9:_-]+(?: [A-Za-z0-9:_-]+)*$/.test(payload.scope))) throw new AuthorizationError(401);
       const principal: VerifiedPrincipal = Object.freeze({
         issuer: config.issuer, subject: payload.sub, scopes: new Set((payload.scope as string | undefined)?.split(' ') ?? []),
+        expiresAt: payload.exp as number,
       });
       authenticated.add(principal);
       identityOutcomes.add(1, { 'aegis.identity.outcome': 'verified' });

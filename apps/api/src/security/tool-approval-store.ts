@@ -1,30 +1,39 @@
-import type { ApprovalRecord, ApprovalStore } from './tool-policy-gateway.js';
+import type { Pool } from 'pg';
+import type { ApprovalConsumption, ApprovalRecord, ApprovalStore } from './tool-policy-gateway.js';
+import { authorisedRunner, type VerifiedIdentity } from '../auth/authority-session.js';
 
-/** Minimal query surface, so the store can run inside a tenant-scoped transaction supplied by the caller. */
+/** Minimal query surface, so the store can run inside a transaction supplied by the caller. */
 export interface TenantQueryable {
   query<R extends Record<string, unknown>>(text: string, values: readonly unknown[]): Promise<{ rows: R[]; rowCount: number | null }>;
 }
 
 /**
- * Runs an operation in one transaction with the tenant context set for row-level security.
- * Production code supplies an authenticated runner. Tests supply a fake.
+ * Runs an operation in one transaction with the tenant context set for row-level security. Used by the execution store (orchestrator
+ * path, outside B1.5). The approval and workflow paths use purpose-bound runners instead (authorisedRunner).
  */
 export type TenantRunner = <T>(tenantId: string, operation: (client: TenantQueryable) => Promise<T>) => Promise<T>;
 
 export interface NewApproval {
   readonly tenantId: string;
+  /** The workflow execution this approval is for. The database refuses a request for another tenant's or another principal's execution. */
+  readonly executionId: string;
   readonly toolName: string;
   readonly actionDigest: string;
-  readonly requestedBy: string;
+  /** The verified requester. Its issuer and subject become the requester reference; a caller cannot name another requester. */
+  readonly identity: VerifiedIdentity;
+  /** Lifetime end. The database accepts only a time in the future and at most one hour ahead, by its own clock. */
   readonly expiresAt: Date;
+  /** The requesting attempt's lease capability. The database requires the live attempt's capability to create a request. */
+  readonly leaseToken: string;
 }
 
 export interface ApprovalAdministration {
+  /** Creates a pending request. Returns the approval id. */
   create(input: NewApproval): Promise<string>;
-  /** Returns true only when a pending, unexpired approval was approved by someone other than the requester. */
-  approve(approvalId: string, tenantId: string, approver: string, now: Date): Promise<boolean>;
-  /** Returns true only when a pending, unexpired approval is rejected. */
-  reject(approvalId: string, tenantId: string, now: Date): Promise<boolean>;
+  /** Records an approval by a verified operator who is not the requester. Returns false when the database refuses (including self-approval). */
+  approve(approvalId: string, tenantId: string, decider: VerifiedIdentity): Promise<boolean>;
+  /** Records a rejection by a verified operator who is not the requester. Returns false when the database refuses. */
+  reject(approvalId: string, tenantId: string, decider: VerifiedIdentity): Promise<boolean>;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -34,22 +43,23 @@ function assertUuid(value: string, label: string): void {
 }
 
 interface ApprovalRow extends Record<string, unknown> {
-  approval_id: string; tenant_id: string; action_digest: string; status: ApprovalRecord['status'];
-  approved_by: string | null; expires_at: Date;
+  approval_id: string; tenant_id: string; action_digest: string; tool_name: string; status: ApprovalRecord['status'];
+  approved_by: string | null; requested_by_ref: string | null; decided_by_ref: string | null; execution_id: string | null;
+  expires_at: Date;
 }
 
 /**
- * Postgres-backed approvals. Every state change is a single conditional statement, so concurrent
- * consumers cannot both succeed. The database trigger (migration 007) also rejects illegal transitions.
+ * Postgres-backed approvals. Every state change is one statement, run as the verified identity on the application login. The database
+ * decides requester, decider, expiry (database clock), execution binding and exactly-once consumption (migration 033).
  */
-export function createPostgresApprovalStore(runTenant: TenantRunner): ApprovalStore & ApprovalAdministration {
+export function createPostgresApprovalStore(pool: Pool): ApprovalStore & ApprovalAdministration {
   return {
-    async get(approvalId, tenantId) {
+    async get(approvalId, tenantId, identity) {
       assertUuid(approvalId, 'approvalId');
       assertUuid(tenantId, 'tenantId');
-      return runTenant(tenantId, async (client) => {
+      return authorisedRunner(pool, identity)(tenantId, 'workflow_read', async (client) => {
         const result = await client.query<ApprovalRow>(
-          `SELECT approval_id, tenant_id, action_digest, status, approved_by, expires_at
+          `SELECT approval_id, tenant_id, action_digest, tool_name, status, approved_by, requested_by_ref, decided_by_ref, execution_id, expires_at
              FROM aegis.tool_approvals WHERE approval_id = $1 AND tenant_id = $2`,
           [approvalId, tenantId],
         );
@@ -59,34 +69,41 @@ export function createPostgresApprovalStore(runTenant: TenantRunner): ApprovalSt
           approvalId: row.approval_id,
           tenantId: row.tenant_id,
           actionDigest: row.action_digest,
+          toolName: row.tool_name,
           status: row.status,
           approvedBy: row.approved_by ?? '',
+          requestedByRef: row.requested_by_ref,
+          decidedByRef: row.decided_by_ref,
+          executionId: row.execution_id,
           expiresAt: row.expires_at,
         };
       });
     },
 
-    async consume(approvalId, tenantId, now) {
-      assertUuid(approvalId, 'approvalId');
-      assertUuid(tenantId, 'tenantId');
-      return runTenant(tenantId, async (client) => {
-        const result = await client.query<{ approval_id: string }>(
-          `UPDATE aegis.tool_approvals SET status = 'consumed', consumed_at = $3
-            WHERE approval_id = $1 AND tenant_id = $2 AND status = 'approved' AND expires_at > $3
-            RETURNING approval_id`,
-          [approvalId, tenantId, now],
+    async consume(request: ApprovalConsumption) {
+      assertUuid(request.approvalId, 'approvalId');
+      assertUuid(request.tenantId, 'tenantId');
+      assertUuid(request.executionId, 'executionId');
+      if (request.toolName.length === 0 || request.toolName.length > 120) throw new RangeError('toolName must be 1 to 120 characters');
+      if (!/^[0-9a-f]{64}$/.test(request.actionDigest)) throw new RangeError('actionDigest must be a SHA-256 hex digest');
+      return authorisedRunner(pool, request.identity)(request.tenantId, 'workflow_drive', async (client) => {
+        // One definer statement checks every condition (migration 034) and consumes exactly once.
+        const result = await client.query<{ ok: boolean }>(
+          'SELECT aegis_authority.approval_consume($1, $2, $3, $4, $5) AS ok',
+          [request.approvalId, request.executionId, request.toolName, request.actionDigest, request.leaseToken],
         );
-        return (result.rowCount ?? 0) === 1;
+        return result.rows[0]?.ok === true;
       });
     },
 
     async create(input) {
       assertUuid(input.tenantId, 'tenantId');
-      return runTenant(input.tenantId, async (client) => {
+      assertUuid(input.executionId, 'executionId');
+      // Migration 034: one definer operation. It requires a live attempt of the verified requester's own execution.
+      return authorisedRunner(pool, input.identity)(input.tenantId, 'workflow_drive', async (client) => {
         const result = await client.query<{ approval_id: string }>(
-          `INSERT INTO aegis.tool_approvals (tenant_id, tool_name, action_digest, status, requested_by, expires_at)
-           VALUES ($1, $2, $3, 'pending', $4, $5) RETURNING approval_id`,
-          [input.tenantId, input.toolName, input.actionDigest, input.requestedBy, input.expiresAt],
+          'SELECT aegis_authority.approval_request($1, $2, $3, $4, $5) AS approval_id',
+          [input.executionId, input.toolName, input.actionDigest, input.expiresAt, input.leaseToken],
         );
         const id = result.rows[0]?.approval_id;
         if (!id) throw new Error('approval was not created');
@@ -94,33 +111,23 @@ export function createPostgresApprovalStore(runTenant: TenantRunner): ApprovalSt
       });
     },
 
-    async reject(approvalId, tenantId, now) {
+    async approve(approvalId, tenantId, decider) {
       assertUuid(approvalId, 'approvalId');
       assertUuid(tenantId, 'tenantId');
-      return runTenant(tenantId, async (client) => {
-        const result = await client.query<{ approval_id: string }>(
-          `UPDATE aegis.tool_approvals SET status = 'rejected', decided_at = $3
-            WHERE approval_id = $1 AND tenant_id = $2 AND status = 'pending' AND expires_at > $3
-            RETURNING approval_id`,
-          [approvalId, tenantId, now],
-        );
-        return (result.rowCount ?? 0) === 1;
+      return authorisedRunner(pool, decider)(tenantId, 'approval_decide', async (client) => {
+        const result = await client.query<{ ok: boolean }>('SELECT aegis_authority.approval_decide($1, $2) AS ok', [approvalId, 'approved']);
+        return result.rows[0]?.ok === true;
       });
     },
 
-    async approve(approvalId, tenantId, approver, now) {
+    async reject(approvalId, tenantId, decider) {
       assertUuid(approvalId, 'approvalId');
       assertUuid(tenantId, 'tenantId');
-      return runTenant(tenantId, async (client) => {
-        const result = await client.query<{ approval_id: string }>(
-          `UPDATE aegis.tool_approvals SET status = 'approved', approved_by = $3, decided_at = $4
-            WHERE approval_id = $1 AND tenant_id = $2 AND status = 'pending' AND expires_at > $4
-              AND requested_by <> $3
-            RETURNING approval_id`,
-          [approvalId, tenantId, approver, now],
-        );
-        return (result.rowCount ?? 0) === 1;
+      return authorisedRunner(pool, decider)(tenantId, 'approval_decide', async (client) => {
+        const result = await client.query<{ ok: boolean }>('SELECT aegis_authority.approval_decide($1, $2) AS ok', [approvalId, 'rejected']);
+        return result.rows[0]?.ok === true;
       });
     },
+
   };
 }

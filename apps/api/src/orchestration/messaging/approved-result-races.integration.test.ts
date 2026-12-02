@@ -1,3 +1,4 @@
+import { boundRunner } from '../../auth/authority-session.js';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
 import { ingestSyntheticCatalog } from '../../documents/ingestion.js';
@@ -6,7 +7,6 @@ import type { TenantQueryable } from '../../security/tool-approval-store.js';
 import { dispatchOnce } from './dispatcher.js';
 import { reconcileCancellations } from './cancellation.js';
 import { receiveMessage, type ReceiveResult } from './inbox.js';
-import { withMessagingContext } from './context.js';
 import { createMessagingTelemetry } from './telemetry.js';
 import { createHarness, closeHarness, readerPrincipal, startInvestigation, startStubEgress, wireOf, SPIFFE, NORTH, QUESTION, type AgentName,
   type Harness, type StubEgress, isolateCancellationBacklog } from './testing/support.js';
@@ -128,8 +128,8 @@ async function reachReviewerResult(executionId: string): Promise<string> {
 
 /** The production gateway request, optionally paused after its flag write and before COMMIT (its row lock is held meanwhile). */
 function gatewayRequest(executionId: string, pause?: { reached: (pid: number) => void; proceed: Promise<void> }) {
-  const runner = (tenant: string, op: (client: TenantQueryable) => Promise<unknown>) =>
-    withMessagingContext(h.pools.gateway, { tenantId: tenant }, async (client) => {
+  const runner = (tenant: string, purpose: string, op: (client: TenantQueryable) => Promise<unknown>) =>
+    boundRunner(h.pools.gateway, readerPrincipal())(tenant, purpose as never, async (client) => {
       const result = await op(client);
       if (pause) {
         pause.reached(Number((await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid', [])).rows[0].pid));

@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { RateLimiter } from './rate-limiter.js';
 import { isAuthenticatedPrincipal, type VerifiedPrincipal } from '../auth/token.js';
+import type { VerifiedIdentity } from '../auth/authority-session.js';
+import { principalRef } from '../auth/principal-ref.js';
 
 /**
  * Deterministic tool-authorisation gateway for AI agents (C10).
@@ -43,6 +45,12 @@ export interface RequestContext {
   readonly agentId: string;
   readonly requestedBy: string;
   readonly now: Date;
+  /** The verified identity the request runs for. Database authority for approvals and rate limits is bound to it, not to userId. */
+  readonly identity: VerifiedIdentity;
+  /** The workflow execution this call belongs to. An approval can be consumed only for the execution it was requested for. */
+  readonly executionId?: string;
+  /** The current attempt's lease capability. In memory only: never logged, audited, returned to a client or written to a payload. */
+  readonly leaseToken?: string;
 }
 
 /**
@@ -56,6 +64,8 @@ export interface ContextBinding {
   readonly tenantId: string;
   readonly agentId: string;
   readonly now: Date;
+  readonly executionId?: string;
+  readonly leaseToken?: string;
 }
 
 /** Thrown when a context is requested for a principal the authentication layer did not produce. */
@@ -76,6 +86,9 @@ export function verifiedRequestContext(principal: VerifiedPrincipal, binding: Co
     agentId: binding.agentId,
     requestedBy: principal.subject,
     now: binding.now,
+    identity: { issuer: principal.issuer, subject: principal.subject, scopes: new Set(principal.scopes), expiresAt: principal.expiresAt },
+    ...(binding.executionId !== undefined ? { executionId: binding.executionId } : {}),
+    ...(binding.leaseToken !== undefined ? { leaseToken: binding.leaseToken } : {}),
   };
   verifiedContexts.add(context);
   return context;
@@ -86,19 +99,35 @@ export interface ApprovalRecord {
   readonly actionDigest: string;
   readonly status: 'pending' | 'approved' | 'rejected' | 'consumed';
   readonly approvedBy: string;
+  readonly requestedByRef: string | null;
+  readonly decidedByRef: string | null;
+  readonly executionId: string | null;
+  readonly toolName: string;
   readonly expiresAt: Date;
   readonly tenantId: string;
 }
 
+/** The complete condition under which an approval may be consumed. Every field is checked by the same statement that consumes it. */
+export interface ApprovalConsumption {
+  readonly approvalId: string;
+  readonly tenantId: string;
+  readonly executionId: string;
+  readonly toolName: string;
+  readonly actionDigest: string;
+  readonly identity: VerifiedIdentity;
+  /** The current attempt's lease capability. Required: the database refuses consumption without the capability of the live attempt. */
+  readonly leaseToken: string;
+}
+
 /** Approval lookups are performed by the gateway from its trusted store. Model output never supplies one. */
 export interface ApprovalStore {
-  /** Tenant-scoped read. Returns undefined for other tenants' approvals. */
-  get(approvalId: string, tenantId: string): Promise<ApprovalRecord | undefined>;
+  /** Tenant-scoped read, performed as the verified identity. Used for diagnostic reasons only; it grants nothing. */
+  get(approvalId: string, tenantId: string, identity: VerifiedIdentity): Promise<ApprovalRecord | undefined>;
   /**
-   * Atomically marks an approved, unexpired approval as consumed. Returns true only for the single call that wins.
-   * Implementations must make this a single conditional write, not a read followed by a write.
+   * Consumes the approval exactly once, only if it is approved, unexpired by database time, bound to this execution, this tool and this
+   * action digest, and the identity is the execution's requester. A single conditional write decides it; nothing is checked beforehand.
    */
-  consume(approvalId: string, tenantId: string, now: Date): Promise<boolean>;
+  consume(request: ApprovalConsumption): Promise<boolean>;
 }
 
 export interface ToolCall {
@@ -190,7 +219,7 @@ export class ToolGateway {
     if (this.limiter !== undefined && limited !== undefined && limited.active) {
       let allowed: boolean;
       try {
-        allowed = await this.limiter.take({ tenantId: context.tenantId, agentId: context.agentId, now: context.now });
+        allowed = await this.limiter.take({ tenantId: context.tenantId, agentId: context.agentId, now: context.now, identity: context.identity });
       } catch {
         // The limiter could not decide. Fail closed.
         return this.denied(call, context, digest, ['rate_limit_unavailable']);
@@ -224,9 +253,12 @@ export class ToolGateway {
     const allowed = reasons.length === 0 && tool !== undefined && agent !== undefined;
     let runId: string | undefined;
     if (allowed) {
-      if (approvalRequired && call.approvalId !== undefined) {
-        // Single atomic consume. If another request won the race, fail closed.
-        const consumed = await this.approvals.consume(call.approvalId, context.tenantId, context.now);
+      if (approvalRequired && call.approvalId !== undefined && context.executionId !== undefined && context.leaseToken !== undefined) {
+        // Single atomic consume, bound to the execution, tool, digest and requester. If another request won the race, fail closed.
+        const consumed = await this.approvals.consume({
+          approvalId: call.approvalId, tenantId: context.tenantId, executionId: context.executionId,
+          toolName: call.toolName, actionDigest: digest, identity: context.identity, leaseToken: context.leaseToken,
+        });
         if (!consumed) reasons.push('approval_consumed');
       }
       if (reasons.length === 0) {
@@ -259,15 +291,19 @@ export class ToolGateway {
   }
 
   private async checkApproval(call: ToolCall, context: RequestContext, digest: string): Promise<DenyReason[]> {
-    if (call.approvalId === undefined) return ['approval_required'];
-    const approval = await this.approvals.get(call.approvalId, context.tenantId);
+    if (call.approvalId === undefined || context.executionId === undefined || context.leaseToken === undefined) return ['approval_required'];
+    const approval = await this.approvals.get(call.approvalId, context.tenantId, context.identity);
     if (!approval) return ['approval_required'];
+    // These reasons explain a refusal. The authority decision is the database's atomic consume, which repeats every condition below.
     const reasons: DenyReason[] = [];
     if (approval.tenantId !== context.tenantId) reasons.push('tenant_mismatch');
+    if (approval.executionId !== context.executionId || approval.toolName !== call.toolName) reasons.push('approval_required');
     if (approval.actionDigest !== digest) reasons.push('approval_digest_mismatch');
     if (approval.status === 'consumed') reasons.push('approval_consumed');
     else if (approval.status !== 'approved') reasons.push('approval_not_approved');
-    if (approval.approvedBy === context.requestedBy || approval.approvedBy === context.agentId) reasons.push('approval_self_approved');
+    if (approval.decidedByRef !== null && approval.decidedByRef === principalRef(context.identity.issuer, context.identity.subject)) {
+      reasons.push('approval_self_approved');
+    }
     if (context.now.getTime() >= approval.expiresAt.getTime()) reasons.push('approval_expired');
     return reasons;
   }

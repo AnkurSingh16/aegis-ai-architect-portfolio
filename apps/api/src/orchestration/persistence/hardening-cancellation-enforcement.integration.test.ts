@@ -1,3 +1,4 @@
+import { boundRunner } from '../../auth/authority-session.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
 import { createDatabasePool } from '../../storage/database.js';
@@ -32,7 +33,7 @@ afterAll(async () => {
 
 describe('remediation 4: cancellation is enforced in the database', () => {
   it('a cancelled execution cannot be moved to a final approved state', async () => {
-    await requestCancellation((tenant, op) => withMessagingContext(h.pools.gateway, { tenantId: tenant }, op),
+    await requestCancellation(boundRunner(h.pools.gateway, readerPrincipal()),
       readerPrincipal(), { tenantId: NORTH, executionId: cancelled.executionId, reason: 'user_request' });
     const stages = ['triage_requested', 'plan_received', 'retrieval_requested', 'evidence_received', 'review_requested', 'review_received'];
     for (const stage of stages) {

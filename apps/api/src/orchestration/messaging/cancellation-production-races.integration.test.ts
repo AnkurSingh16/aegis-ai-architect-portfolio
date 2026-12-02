@@ -1,9 +1,9 @@
+import { boundRunner } from '../../auth/authority-session.js';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { requestCancellation } from '../../investigation/gateway.js';
 import type { TenantQueryable } from '../../security/tool-approval-store.js';
 import { reconcileCancellations } from './cancellation.js';
 import { receiveMessage } from './inbox.js';
-import { withMessagingContext } from './context.js';
 import { createHarness, closeHarness, readerPrincipal, roleUrl, spawnMessagingWorker, startInvestigation, wireOf, SPIFFE, NORTH, type Harness,
   isolateCancellationBacklog } from './testing/support.js';
 
@@ -103,8 +103,8 @@ const drainDue = (): Promise<void> => isolateCancellationBacklog(h);
  * test can hold the gateway's row lock while another session runs.
  */
 function gatewayRequest(executionId: string, pause?: { reached: (pid: number) => void; proceed: Promise<void> }) {
-  const runner = (tenant: string, op: (client: TenantQueryable) => Promise<unknown>) =>
-    withMessagingContext(h.pools.gateway, { tenantId: tenant }, async (client) => {
+  const runner = (tenant: string, purpose: string, op: (client: TenantQueryable) => Promise<unknown>) =>
+    boundRunner(h.pools.gateway, readerPrincipal())(tenant, purpose as never, async (client) => {
       const result = await op(client);
       if (pause) {
         pause.reached(Number((await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid', [])).rows[0].pid));

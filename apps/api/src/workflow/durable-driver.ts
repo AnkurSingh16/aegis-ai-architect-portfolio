@@ -8,9 +8,10 @@ import type { WorkflowMetricsSink } from './workflow-metrics.js';
  * The gate is backed by the tool approval store, so approvals are tenant-scoped and single-use.
  */
 export interface ApprovalGate {
-  createApproval(): Promise<string>;
+  /** The current attempt's lease capability is passed to every operation that changes approval state (migration 035). */
+  createApproval(leaseToken: string): Promise<string>;
   status(approvalId: string): Promise<'approved' | 'pending' | 'rejected' | 'expired' | 'consumed'>;
-  consume(approvalId: string): Promise<boolean>;
+  consume(approvalId: string, leaseToken: string): Promise<boolean>;
 }
 
 export type DriverOutcome =
@@ -160,8 +161,10 @@ async function attemptOnce(input: DriverInput): Promise<DriverOutcome> {
   // Approval gate: a side-effecting attempt waits for a human decision before it may start.
   let consumeApproval = false;
   if (input.approvalGate) {
+    const capability = store.leaseCapability(executionId, owner);
+    if (capability === undefined) return { status: 'not_claimable' };
     if (!claimed.approvalGranted || claimed.approvalId === null) {
-      const approvalId = await input.approvalGate.createApproval();
+      const approvalId = await input.approvalGate.createApproval(capability);
       await store.transition({ executionId, tenantId, owner, expectedVersion: version, state: 'awaiting_approval', attempts: claimed.attempts,
         nextAttemptAt: null, lastErrorClass: null, keepLease: false, leaseExpiresAt, now, approval: { kind: 'request', approvalId } });
       return { status: 'approval_requested', approvalId };
@@ -171,7 +174,7 @@ async function attemptOnce(input: DriverInput): Promise<DriverOutcome> {
     if (decision !== 'approved') {
       return cancelNow(decision === 'expired' ? 'approval_expired' : 'approval_rejected', now);
     }
-    if (!(await input.approvalGate.consume(claimed.approvalId))) return cancelNow('approval_already_consumed', now);
+    if (!(await input.approvalGate.consume(claimed.approvalId, capability))) return cancelNow('approval_already_consumed', now);
     consumeApproval = true;
   }
 

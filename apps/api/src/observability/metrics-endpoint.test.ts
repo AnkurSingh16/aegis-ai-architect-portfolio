@@ -5,8 +5,8 @@ import { createWorkflowMetrics } from '../workflow/workflow-metrics.js';
 import { METRICS_PATH, metricsEndpointEnabled, registerMetricsRoute } from './metrics-endpoint.js';
 
 const issuer = 'https://issuer.example.test/';
-const observer: VerifiedPrincipal = { issuer, subject: 'ops-1', scopes: new Set(['observe:metrics']) };
-const reader: VerifiedPrincipal = { issuer, subject: 'reader-1', scopes: new Set(['read:cases', 'write:cases']) };
+const observer: VerifiedPrincipal = { issuer, subject: 'ops-1', scopes: new Set(['observe:metrics']), expiresAt: 4102444800 };
+const reader: VerifiedPrincipal = { issuer, subject: 'reader-1', scopes: new Set(['read:cases', 'write:cases']), expiresAt: 4102444800 };
 const verify = async (authorization: string | undefined): Promise<VerifiedPrincipal> => {
   if (authorization === 'Bearer observer') return observer;
   if (authorization === 'Bearer reader') return reader;

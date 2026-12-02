@@ -24,19 +24,20 @@ describe('identity boundary: the gateway accepts only contexts from authenticate
   });
 
   it('refuses a principal object built by hand, with any scopes it claims', () => {
-    const fabricated = { issuer: 'https://issuer.example.test/', subject: 'admin', scopes: new Set(['read:cases', 'write:cases']) };
+    const fabricated = { issuer: 'https://issuer.example.test/', subject: 'admin', scopes: new Set(['read:cases', 'write:cases']), expiresAt: 4102444800 };
     expect(() => verifiedRequestContext(fabricated, { tenantId: 'tenant-a', agentId: 'triage-agent', now }))
       .toThrow(UnauthenticatedPrincipalError);
   });
 
   it('refuses a copy of a genuine principal that widens its scopes', async () => {
     const genuine = await auth.principal('user-7', ['read:cases']);
-    const widened = { ...genuine, scopes: new Set(['read:cases', 'write:cases']) };
+    const widened = { ...genuine, scopes: new Set(['read:cases', 'write:cases']), expiresAt: 4102444800 };
     expect(() => verifiedRequestContext(widened, { tenantId: 'tenant-a', agentId: 'triage-agent', now })).toThrow(UnauthenticatedPrincipalError);
   });
 
   it('denies a context assembled by hand, even when it looks complete', async () => {
-    const forged: RequestContext = { tenantId: 'tenant-a', userId: 'someone-else', userScopes: ['read:cases'], agentId: 'triage-agent', requestedBy: 'someone-else', now };
+    const forged: RequestContext = { tenantId: 'tenant-a', userId: 'someone-else', userScopes: ['read:cases'], agentId: 'triage-agent', requestedBy: 'someone-else', now,
+      identity: { issuer: 'https://issuer.example.test/', subject: 'someone-else', scopes: new Set(['read:cases']), expiresAt: 4102444800 } };
     const decision = await gateway().authorise(call, forged);
     expect(decision).toMatchObject({ allowed: false, reasons: ['unverified_context'] });
     expect(decision.runId).toBeUndefined();

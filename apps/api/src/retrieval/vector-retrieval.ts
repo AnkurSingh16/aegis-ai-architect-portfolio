@@ -6,13 +6,13 @@ export async function storeChunkEmbeddings(client: TenantQueryable, tenantId: st
   rows: readonly { chunkId: string; vector: readonly number[] }[]): Promise<number> {
   let stored = 0;
   for (const row of rows) {
-    const result = await client.query(
-      `INSERT INTO aegis.chunk_embeddings (chunk_id, tenant_id, model, model_digest, embedding)
-       VALUES ($1, $2, $3, $4, $5::vector)
-       ON CONFLICT (chunk_id, model) DO NOTHING`,
+    // Migration 031: the database operation performs the same ON CONFLICT (chunk_id, model) DO NOTHING insert under the verified
+    // embedding_write grant. It returns 1 for a new row and 0 for a duplicate.
+    const result = await client.query<{ stored: number }>(
+      'SELECT aegis_authority.store_chunk_embedding($1::uuid, $2::uuid, $3, $4, $5) AS stored',
       [row.chunkId, tenantId, EMBEDDING_MODEL, EMBEDDING_MODEL_DIGEST, toVectorLiteral(row.vector)],
     );
-    stored += result.rowCount ?? 0;
+    stored += result.rows[0]?.stored ?? 0;
   }
   return stored;
 }

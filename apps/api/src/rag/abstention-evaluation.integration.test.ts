@@ -33,7 +33,7 @@ const readerSubject = `${prefix}|north`;
 const admin = new Pool({ connectionString: adminUrl, max: 1 });
 const runtime = createDatabasePool(runtimeUrl, 2);
 const ingestion = new Pool({ connectionString: ingestionUrl, max: 1 });
-const principal: VerifiedPrincipal = { issuer, subject: readerSubject, scopes: new Set(['read:cases']) };
+const principal: VerifiedPrincipal = { issuer, subject: readerSubject, scopes: new Set(['read:cases']), expiresAt: 4102444800 };
 const run: ClientRunner = (operation) => withAuthenticatedTransaction(runtime, principal, north.tenantId, 'read:cases', operation);
 const retriever = lexicalEvidenceRetriever(run, north.tenantId);
 

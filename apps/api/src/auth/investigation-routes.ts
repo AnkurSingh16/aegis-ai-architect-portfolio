@@ -1,8 +1,8 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
 import { AuthorizationError, type VerifiedPrincipal, type VerifyToken } from './token.js';
-import { GatewayError, readInvestigation, requestCancellation, submitInvestigation, type Principal } from '../investigation/gateway.js';
-import { withMessagingContext } from '../orchestration/messaging/context.js';
+import { GatewayError, readInvestigation, requestCancellation, submitInvestigation, type AuthorityRunner, type Principal } from '../investigation/gateway.js';
+import { withBoundTransaction } from './authority-session.js';
 
 /**
  * Authenticated investigation API. Every route verifies the bearer token, then calls the investigation gateway, which checks tenant
@@ -32,9 +32,11 @@ export function registerInvestigationRoutes(app: FastifyInstance, gateway: Pool,
     const principalOf = (request: FastifyRequest): Principal => {
       const verified = principals.get(request);
       if (!verified) throw new AuthorizationError(401);
-      return { issuer: verified.issuer, subject: verified.subject, scopes: verified.scopes };
+      return { issuer: verified.issuer, subject: verified.subject, scopes: verified.scopes, expiresAt: verified.expiresAt };
     };
-    const run = (tenantId: string, operation: Parameters<typeof withMessagingContext>[2]) => withMessagingContext(gateway, { tenantId }, operation);
+    // Each operation binds authority to the verified principal, the tenant and its purpose, on the gateway's own connection.
+    const runFor = (principal: Principal): AuthorityRunner => (tenantId, purpose, operation) =>
+      withBoundTransaction(gateway, principal, tenantId, purpose, operation);
 
     investigationApp.post<{ Params: { tenantId: string }; Body: { question: string }; Headers: { 'idempotency-key': string } }>(
       '/api/tenants/:tenantId/investigations', {
@@ -45,7 +47,8 @@ export function registerInvestigationRoutes(app: FastifyInstance, gateway: Pool,
           body: { type: 'object', required: ['question'], additionalProperties: false, properties: { question: { type: 'string', minLength: 1, maxLength: 1000 } } },
         },
       }, async (request, reply) => {
-        const result = await submitInvestigation(run as never, principalOf(request), {
+        const principal = principalOf(request);
+        const result = await submitInvestigation(runFor(principal), principal, {
           tenantId: request.params.tenantId, idempotencyKey: request.headers['idempotency-key'], question: request.body.question });
         const location = `/api/tenants/${request.params.tenantId}/investigations/${result.executionId}`;
         return reply.code(result.created ? 202 : 200).header('Location', location)
@@ -55,7 +58,7 @@ export function registerInvestigationRoutes(app: FastifyInstance, gateway: Pool,
     investigationApp.get<{ Params: { tenantId: string; executionId: string } }>('/api/tenants/:tenantId/investigations/:executionId', {
       schema: { params: { type: 'object', required: ['tenantId', 'executionId'], additionalProperties: false,
         properties: { tenantId: uuid, executionId: uuid } } },
-    }, async (request) => readInvestigation(run as never, principalOf(request),
+    }, async (request) => readInvestigation(runFor(principalOf(request)), principalOf(request),
       { tenantId: request.params.tenantId, executionId: request.params.executionId }));
 
     investigationApp.post<{ Params: { tenantId: string; executionId: string }; Body: { reason: string } }>(
@@ -65,7 +68,7 @@ export function registerInvestigationRoutes(app: FastifyInstance, gateway: Pool,
           params: { type: 'object', required: ['tenantId', 'executionId'], additionalProperties: false, properties: { tenantId: uuid, executionId: uuid } },
           body: { type: 'object', required: ['reason'], additionalProperties: false, properties: { reason: { type: 'string', pattern: '^[a-z_]{1,40}$' } } },
         },
-      }, async (request) => requestCancellation(run as never, principalOf(request),
+      }, async (request) => requestCancellation(runFor(principalOf(request)), principalOf(request),
         { tenantId: request.params.tenantId, executionId: request.params.executionId, reason: request.body.reason }));
   });
 }
